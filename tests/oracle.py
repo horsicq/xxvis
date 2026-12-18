@@ -12,6 +12,9 @@ codec yet are listed as SKIP and do not fail the run.
 import os
 import subprocess
 import sys
+from pathlib import Path
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from layered_capped import capped
 
 try:
     from PIL import Image, ImageDraw
@@ -44,7 +47,7 @@ FIXTURES = [
     ("bmp_32", "bmp", "RGBA", {}, 0),
     ("png_gray1", "png", "1", {}, 0),
     ("png_gray8", "png", "L", {}, 0),
-    ("png_gray16", "png", "I;16", {}, 1),
+    ("png_gray16", "png", "I;16", {}, 0),
     ("png_la", "png", "LA", {}, 0),
     ("png_rgb", "png", "RGB", {}, 0),
     ("png_rgba", "png", "RGBA", {}, 0),
@@ -138,31 +141,33 @@ def main():
             skipped += 1
             continue
         raw = os.path.join(work, name + ".raw")
-        r = subprocess.run([dump, path, raw], capture_output=True, text=True)
-        out = r.stdout.strip()
+        r = capped([dump, path, raw], raw + '.log')
+        out = r.stdout.decode(errors='replace').strip()
         if r.returncode == 2 and ("unknown format" in out or "no decoder" in out):
             print("SKIP %-22s no xxvis codec (%s)" % (name, out))
             skipped += 1
             continue
         if r.returncode != 0:
-            print("FAIL %-22s xxvis: %s %s" % (name, out, r.stderr.strip()))
+            print("FAIL %-22s xxvis (exit %s): %s" % (name, r.returncode, out))
             failed += 1
             continue
         ref = Image.open(path)
         ref.seek(0)
         if ref.mode.startswith("I;16") or ref.mode == "I":
             # Pillow clips 16-bit samples to 255; xxvis keeps the high byte
-            ref = ref.convert("I").point(lambda v: v * (1.0 / 256)).convert("L")
+            ref = Image.frombytes("L", ref.size, bytes(max(0, min(255, int(v) >> 8))
+                                                      for v in ref.get_flattened_data()))
         ref = ref.convert("RGBA")
+        reference_size = ref.size
+        refb = ref.tobytes()
         with open(raw, "rb") as f:
             head = f.readline().split()
             w, h = int(head[0]), int(head[1])
             data = f.read()
-        if (w, h) != ref.size:
-            print("FAIL %-22s size %dx%d, Pillow %dx%d" % (name, w, h, ref.size[0], ref.size[1]))
+        if (w, h) != reference_size:
+            print("FAIL %-22s size %dx%d, Pillow %dx%d" % (name, w, h, reference_size[0], reference_size[1]))
             failed += 1
             continue
-        refb = ref.tobytes()
         worst = 0
         bad = 0
         first = None

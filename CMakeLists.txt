@@ -47,23 +47,63 @@ if(XXVIS_BUILD_TESTS)
         target_compile_options(xxvis_unit PRIVATE /W4 /utf-8)
         target_compile_definitions(xxvis_unit PRIVATE _CRT_SECURE_NO_WARNINGS)
     endif()
-    add_test(NAME xxvis.unit COMMAND xxvis_unit)
-    # Decoder oracle: tests/oracle.py compares every codec against Pillow
-    # when Python with Pillow is available.
+    # Test helpers: decode one frame (dump), every frame (dump_frames),
+    # damaged-input driver (damage), raw-codec option probe (raw_options).
+    add_executable(xxvis_dump tests/dump.c)
+    add_executable(xxvis_dump_frames tests/dump_frames.c)
+    add_executable(xxvis_damage tests/damage.c)
+    add_executable(xxvis_raw_options tests/raw_options.c)
+    foreach(t xxvis_dump xxvis_dump_frames xxvis_damage xxvis_raw_options)
+        target_link_libraries(${t} PRIVATE xxvis::xxvis)
+        if(MSVC)
+            target_compile_definitions(${t} PRIVATE _CRT_SECURE_NO_WARNINGS)
+        endif()
+    endforeach()
+    # Decoder oracles compare the codecs against Pillow / ffmpeg / spec buffers
+    # when Python with Pillow is available. Every decoder run is capped.
     find_package(Python3 COMPONENTS Interpreter QUIET)
     if(Python3_FOUND)
-        add_executable(xxvis_dump tests/dump.c)
-        target_link_libraries(xxvis_dump PRIVATE xxvis::xxvis)
-        if(MSVC)
-            target_compile_definitions(xxvis_dump PRIVATE _CRT_SECURE_NO_WARNINGS)
-        endif()
+        add_test(NAME xxvis.unit COMMAND ${Python3_EXECUTABLE} -I
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/layered_unit.py" $<TARGET_FILE:xxvis_unit>
+            "${CMAKE_CURRENT_BINARY_DIR}/unit_capped.log")
+        set_tests_properties(xxvis.unit PROPERTIES TIMEOUT 75)
         add_test(NAME xxvis.oracle COMMAND ${Python3_EXECUTABLE} -I "${CMAKE_CURRENT_SOURCE_DIR}/tests/oracle.py"
             $<TARGET_FILE:xxvis_dump> "${CMAKE_CURRENT_BINARY_DIR}/oracle")
         set_tests_properties(xxvis.oracle PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
+        add_test(NAME xxvis.oracle_layered COMMAND ${Python3_EXECUTABLE} -I "${CMAKE_CURRENT_SOURCE_DIR}/tests/oracle_layered.py"
+            $<TARGET_FILE:xxvis_dump> "${CMAKE_CURRENT_BINARY_DIR}/oracle_layered")
+        set_tests_properties(xxvis.oracle_layered PROPERTIES TIMEOUT 3600)
+        add_test(NAME xxvis.oracle_misc COMMAND ${Python3_EXECUTABLE} -I "${CMAKE_CURRENT_SOURCE_DIR}/tests/oracle_misc.py"
+            $<TARGET_FILE:xxvis_dump_frames> "${CMAKE_CURRENT_BINARY_DIR}/oracle_misc")
+        set_tests_properties(xxvis.oracle_misc PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1800)
+    else()
+        add_test(NAME xxvis.unit COMMAND xxvis_unit)
     endif()
 endif()
 
 if(XXVIS_BUILD_PRIVATE_TESTS)
     enable_testing()
     add_subdirectory(private_tests)
+endif()
+
+# lane layered: instrument raster codecs/core and their inflater for damage checks.
+# Other format readers retain the normal build; this keeps the check incremental.
+option(XXVIS_LAYERED_ASAN "AddressSanitizer for image decoder validation" OFF)
+if(XXVIS_LAYERED_ASAN AND MSVC)
+    get_target_property(_layered_sources xxfclib SOURCES)
+    foreach(_layered_src IN LISTS _layered_sources)
+        if(_layered_src MATCHES "src/formats/image/.*_codec[.]c$|src/formats/image/xx_image[^/]*[.]c$|src/algo/deflate/.*[.]c$")
+            if(NOT IS_ABSOLUTE "${_layered_src}")
+                set(_layered_src "${XXVIS_XXFCLIB_SOURCE_DIR}/${_layered_src}")
+            endif()
+            set_source_files_properties("${_layered_src}" TARGET_DIRECTORY xxfclib
+                PROPERTIES COMPILE_OPTIONS "/fsanitize=address;/Zi")
+        endif()
+    endforeach()
+    foreach(_layered_target xxvis_dump xxvis_unit xxvis_damage)
+        if(TARGET ${_layered_target})
+            target_compile_options(${_layered_target} PRIVATE /fsanitize=address /Zi)
+            target_link_options(${_layered_target} PRIVATE /DEBUG /INCREMENTAL:NO)
+        endif()
+    endforeach()
 endif()

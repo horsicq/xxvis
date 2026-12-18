@@ -17,17 +17,38 @@ const char *xxvis_version(void)
 uint8_t *xxvis_compose_frame(const xx_image *img, size_t frame)
 {
     uint8_t *canvas;
+    uint8_t *prev = NULL;
     uint32_t w, h;
+    uint8_t background[4] = {0, 0, 0, 0};
+    size_t bytes;
     if (!img || frame >= img->frame_count) return NULL;
     w = img->width ? img->width : img->frames[0].width;
     h = img->height ? img->height : img->frames[0].height;
-    if ((uint64_t)w * h > SIZE_MAX / 4) return NULL;
-    canvas = (uint8_t *)calloc((size_t)w * h, 4);
+    if (!w || !h || (uint64_t)w * h > SIZE_MAX / 4) return NULL;
+    bytes = (size_t)w * h * 4;
+    canvas = (uint8_t *)calloc(1, bytes);
     if (!canvas) return NULL;
-    /* Replay frames 0..frame with GIF-style disposal: 2 = restore background
-     * (transparent), 3 = restore previous (approximated by keeping). */
+    if (strcmp(img->info.codec, "gif") == 0 && !img->info.has_alpha && img->background) {
+        background[0] = (uint8_t)(img->background >> 24);
+        background[1] = (uint8_t)(img->background >> 16);
+        background[2] = (uint8_t)(img->background >> 8);
+        background[3] = (uint8_t)img->background;
+        for (size_t i = 0; i < bytes; i += 4) memcpy(canvas + i, background, 4);
+    }
+    /* Replay frames 0..frame with GIF/APNG disposal: 2 = restore background
+     * (transparent), 3 = restore previous. */
     for (size_t k = 0; k <= frame; ++k) {
         const xx_image_frame *f = &img->frames[k];
+        if (k < frame && f->dispose == 3) {
+            if (!prev) {
+                prev = (uint8_t *)malloc(bytes);
+                if (!prev) {
+                    free(canvas);
+                    return NULL;
+                }
+            }
+            memcpy(prev, canvas, bytes);
+        }
         for (uint32_t y = 0; y < f->height; ++y) {
             int64_t cy = (int64_t)f->y + y;
             if (cy < 0 || cy >= h) continue;
@@ -38,12 +59,13 @@ uint8_t *xxvis_compose_frame(const xx_image *img, size_t frame)
                 if (cx < 0 || cx >= w) continue;
                 s = f->rgba + ((size_t)y * f->width + x) * 4;
                 d = canvas + ((size_t)cy * w + (size_t)cx) * 4;
-                if (s[3] == 255) memcpy(d, s, 4);
+                if (f->blend == 1 || s[3] == 255) memcpy(d, s, 4);
                 else if (s[3]) {
                     unsigned a = s[3], ia = 255 - a, da = d[3];
-                    unsigned oa = a + da * ia / 255;
-                    for (int c = 0; c < 3; ++c) d[c] = (uint8_t)(oa ? (s[c] * a + d[c] * da * ia / 255) / oa : 0);
-                    d[3] = (uint8_t)oa;
+                    unsigned oa = a * 255 + da * ia;
+                    for (int c = 0; c < 3; ++c)
+                        d[c] = (uint8_t)((s[c] * a * 255 + d[c] * da * ia + oa / 2) / oa);
+                    d[3] = (uint8_t)((oa + 127) / 255);
                 }
             }
         }
@@ -53,11 +75,14 @@ uint8_t *xxvis_compose_frame(const xx_image *img, size_t frame)
                 if (cy < 0 || cy >= h) continue;
                 for (uint32_t x = 0; x < f->width; ++x) {
                     int64_t cx = (int64_t)f->x + x;
-                    if (cx >= 0 && cx < w) memset(canvas + ((size_t)cy * w + (size_t)cx) * 4, 0, 4);
+                    if (cx >= 0 && cx < w) memcpy(canvas + ((size_t)cy * w + (size_t)cx) * 4, background, 4);
                 }
             }
+        } else if (k < frame && f->dispose == 3) {
+            memcpy(canvas, prev, bytes);
         }
     }
+    free(prev);
     return canvas;
 }
 
