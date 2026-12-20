@@ -14,16 +14,50 @@ const char *xxvis_version(void)
     return XXVIS_VERSION_STRING;
 }
 
-uint8_t *xxvis_compose_frame(const xx_image *img, size_t frame)
+/* Logical screen size: image->width x height, else the size of frame 0. */
+static void xv_screen(const xx_image *img, uint32_t *w, uint32_t *h)
+{
+    *w = img->width ? img->width : img->frames[0].width;
+    *h = img->height ? img->height : img->frames[0].height;
+}
+
+bool xxvis_is_animation(const xx_image *img)
+{
+    const xx_image_frame *f;
+    uint32_t w, h;
+    if (!img || !img->frame_count || !img->frames) return false;
+    /* Set by the animation codecs (GIF, APNG, WebP, FLIC, ANI, Aseprite,
+     * animated Xcursor, ...); never by still multi-image files (icon sizes,
+     * TIFF / DCX / MIFF pages, mipmaps, layers). */
+    if (img->info.is_animated) return true;
+    if (img->frame_count != 1) return false;
+    /* one frame placed on a larger logical screen (a one-frame GIF / APNG) */
+    f = &img->frames[0];
+    xv_screen(img, &w, &h);
+    return f->x || f->y || f->width != w || f->height != h;
+}
+
+/* A copy of frame @p frame as stored, w * h * 4 bytes. */
+static uint8_t *xv_copy_frame(const xx_image_frame *f)
+{
+    uint8_t *copy;
+    size_t bytes;
+    if (!f->rgba || !f->width || !f->height || (uint64_t)f->width * f->height > SIZE_MAX / 4) return NULL;
+    bytes = (size_t)f->width * f->height * 4;
+    copy = (uint8_t *)malloc(bytes);
+    if (copy) memcpy(copy, f->rgba, bytes);
+    return copy;
+}
+
+/* Replays frames 0..frame of an animation onto the logical screen. */
+static uint8_t *xv_compose_animation(const xx_image *img, size_t frame)
 {
     uint8_t *canvas;
     uint8_t *prev = NULL;
     uint32_t w, h;
     uint8_t background[4] = {0, 0, 0, 0};
     size_t bytes;
-    if (!img || frame >= img->frame_count) return NULL;
-    w = img->width ? img->width : img->frames[0].width;
-    h = img->height ? img->height : img->frames[0].height;
+    xv_screen(img, &w, &h);
     if (!w || !h || (uint64_t)w * h > SIZE_MAX / 4) return NULL;
     bytes = (size_t)w * h * 4;
     canvas = (uint8_t *)calloc(1, bytes);
@@ -36,7 +70,9 @@ uint8_t *xxvis_compose_frame(const xx_image *img, size_t frame)
         for (size_t i = 0; i < bytes; i += 4) memcpy(canvas + i, background, 4);
     }
     /* Replay frames 0..frame with GIF/APNG disposal: 2 = restore background
-     * (transparent), 3 = restore previous. */
+     * (transparent), 3 = restore previous.  blend 1 replaces the pixels: the
+     * codecs whose frames are each the whole picture (WebP, FLIC, ANI, ...)
+     * set it, so those frames come back unchanged. */
     for (size_t k = 0; k <= frame; ++k) {
         const xx_image_frame *f = &img->frames[k];
         if (k < frame && f->dispose == 3) {
@@ -83,6 +119,55 @@ uint8_t *xxvis_compose_frame(const xx_image *img, size_t frame)
         }
     }
     free(prev);
+    return canvas;
+}
+
+uint8_t *xxvis_frame_pixels(const xx_image *img, size_t frame, uint32_t *width, uint32_t *height)
+{
+    uint8_t *rgba;
+    uint32_t w, h;
+    if (!img || frame >= img->frame_count || !img->frames || !width || !height) return NULL;
+    if (xxvis_is_animation(img)) {
+        xv_screen(img, &w, &h);
+        rgba = xv_compose_animation(img, frame);
+    } else {
+        /* still multi-image file: the requested frame, unchanged */
+        w = img->frames[frame].width;
+        h = img->frames[frame].height;
+        rgba = xv_copy_frame(&img->frames[frame]);
+    }
+    if (rgba) {
+        *width = w;
+        *height = h;
+    }
+    return rgba;
+}
+
+uint8_t *xxvis_compose_frame(const xx_image *img, size_t frame)
+{
+    const xx_image_frame *f;
+    uint8_t *canvas;
+    uint32_t w, h;
+    if (!img || frame >= img->frame_count || !img->frames) return NULL;
+    if (xxvis_is_animation(img)) return xv_compose_animation(img, frame);
+    f = &img->frames[frame];
+    xv_screen(img, &w, &h);
+    if (f->width == w && f->height == h && !f->x && !f->y) return xv_copy_frame(f);
+    /* A still frame of another size (a smaller icon, a page of another size):
+     * the frame alone, unblended, at its position on a transparent logical
+     * screen, clipped.  xxvis_frame_pixels returns it at its own size. */
+    if (!w || !h || (uint64_t)w * h > SIZE_MAX / 4 || !f->rgba) return NULL;
+    canvas = (uint8_t *)calloc((size_t)w * h, 4);
+    if (!canvas) return NULL;
+    for (uint32_t y = 0; y < f->height; ++y) {
+        int64_t cy = (int64_t)f->y + y;
+        int64_t x0 = f->x, x1 = (int64_t)f->x + f->width;
+        if (cy < 0 || cy >= h) continue;
+        if (x0 < 0) x0 = 0;
+        if (x1 > (int64_t)w) x1 = w;
+        if (x1 <= x0) continue;
+        memcpy(canvas + ((size_t)cy * w + (size_t)x0) * 4, f->rgba + ((size_t)y * f->width + (size_t)(x0 - f->x)) * 4, (size_t)(x1 - x0) * 4);
+    }
     return canvas;
 }
 

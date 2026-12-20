@@ -2,7 +2,7 @@
  * SPDX-License-Identifier: MIT
  *
  * xxvis unit tests: round trips through every codec that can save, the
- * property helpers, quantisation, detection and error paths.
+ * property helpers, quantisation, detection, error paths and frame composition.
  */
 
 #include "xxfclib/formats/image/xx_image_codec.h"
@@ -243,6 +243,101 @@ static void test_table(void)
     printf("  %u codecs, %u load, %u save\n", (unsigned)xx_image_codec_count(), (unsigned)loadable, (unsigned)saveable);
 }
 
+/* two frames: 4 x 3 opaque red, then 2 x 2 half-transparent green at (1, 1) */
+static void make_two(xx_image *img, bool animated, uint32_t blend)
+{
+    static const uint8_t red[4] = {255, 0, 0, 255}, green[4] = {0, 255, 0, 128};
+    xx_image_frame *f;
+    xx_image_init(img);
+    f = xx_image_add_frame(img, 4, 3);
+    CHECK(f != NULL);
+    if (!f) return;
+    for (size_t i = 0; i < 12; ++i) memcpy(f->rgba + i * 4, red, 4);
+    f = xx_image_add_frame(img, 2, 2);
+    CHECK(f != NULL);
+    if (!f) return;
+    for (size_t i = 0; i < 4; ++i) memcpy(f->rgba + i * 4, green, 4);
+    f->x = 1;
+    f->y = 1;
+    f->blend = blend;
+    img->width = 4;
+    img->height = 3;
+    img->info.is_animated = animated;
+}
+
+/* xxvis_frame_pixels / xxvis_compose_frame: stills unchanged, animations composed */
+static void test_compose(void)
+{
+    xx_image img;
+    uint8_t *p;
+    uint32_t w = 0, h = 0;
+
+    /* still (icon sizes, pages): frame 1 at its own size, never blended over frame 0 */
+    make_two(&img, false, 0);
+    CHECK(!xxvis_is_animation(&img));
+    p = xxvis_frame_pixels(&img, 1, &w, &h);
+    CHECK(p && w == 2 && h == 2 && memcmp(p, img.frames[1].rgba, 16) == 0);
+    free(p);
+    p = xxvis_frame_pixels(&img, 0, &w, &h);
+    CHECK(p && w == 4 && h == 3 && memcmp(p, img.frames[0].rgba, 48) == 0);
+    free(p);
+    /* the screen-sized variant: the frame alone at its offset on a transparent screen */
+    p = xxvis_compose_frame(&img, 1);
+    CHECK(p != NULL);
+    if (p) {
+        static const uint8_t clear[4] = {0, 0, 0, 0};
+        CHECK(memcmp(p, clear, 4) == 0);                          /* (0, 0): no red from frame 0 */
+        CHECK(memcmp(p + (1 * 4 + 1) * 4, img.frames[1].rgba, 4) == 0); /* (1, 1): green unchanged */
+        CHECK(memcmp(p + (2 * 4 + 3) * 4, clear, 4) == 0);
+    }
+    free(p);
+    p = xxvis_compose_frame(&img, 0);
+    CHECK(p && memcmp(p, img.frames[0].rgba, 48) == 0);
+    free(p);
+    xx_image_free(&img);
+
+    /* animation: green alpha-over red */
+    make_two(&img, true, 0);
+    CHECK(xxvis_is_animation(&img));
+    p = xxvis_frame_pixels(&img, 1, &w, &h);
+    CHECK(p && w == 4 && h == 3);
+    if (p) {
+        const uint8_t *q = p + (1 * 4 + 1) * 4;
+        CHECK(q[0] == 127 && q[1] == 128 && q[2] == 0 && q[3] == 255);
+        CHECK(p[0] == 255 && p[1] == 0 && p[3] == 255);
+    }
+    free(p);
+    xx_image_free(&img);
+
+    /* animation with blend 1 (replace): the frame's pixels as stored */
+    make_two(&img, true, 1);
+    p = xxvis_compose_frame(&img, 1);
+    CHECK(p && memcmp(p + (1 * 4 + 1) * 4, img.frames[1].rgba, 4) == 0 && p[0] == 255);
+    free(p);
+    xx_image_free(&img);
+
+    /* one frame placed on a larger screen counts as an animation (one-frame GIF) */
+    xx_image_init(&img);
+    CHECK(xx_image_add_frame(&img, 2, 2) != NULL);
+    img.width = 5;
+    img.height = 4;
+    if (img.frame_count) img.frames[0].x = 3;
+    CHECK(xxvis_is_animation(&img));
+    p = xxvis_frame_pixels(&img, 0, &w, &h);
+    CHECK(p && w == 5 && h == 4);
+    free(p);
+    xx_image_free(&img);
+
+    /* bad arguments */
+    xx_image_init(&img);
+    CHECK(!xxvis_is_animation(NULL) && !xxvis_is_animation(&img));
+    CHECK(xxvis_frame_pixels(&img, 0, &w, &h) == NULL && xxvis_compose_frame(&img, 0) == NULL);
+    CHECK(xxvis_frame_pixels(NULL, 0, &w, &h) == NULL && xxvis_compose_frame(NULL, 0) == NULL);
+    make_two(&img, false, 0);
+    CHECK(xxvis_frame_pixels(&img, 2, &w, &h) == NULL && xxvis_frame_pixels(&img, 0, NULL, &h) == NULL);
+    xx_image_free(&img);
+}
+
 int main(void)
 {
     printf("xxvis %s\n", xxvis_version());
@@ -252,6 +347,7 @@ int main(void)
     for (size_t i = 0; i < xx_image_codec_count(); ++i)
         if (xx_image_codec_can_save(xx_image_codec_at(i)) && xx_image_codec_can_load(xx_image_codec_at(i))) round_trip(xx_image_codec_at(i));
     test_errors();
+    test_compose();
     if (g_fail) {
         printf("FAILED: %d check(s)\n", g_fail);
         return 1;

@@ -12,12 +12,15 @@
  *   formats without a magic).
  * Options:
  *   --frame N     dump raw frame N
- *   --compose N   compose the animation up to frame N on the logical canvas
+ *   --compose N   frame N as shown (xxvis_frame_pixels): an animation composed up to
+ *                 frame N on the logical canvas, a still frame unchanged at its own size
  *   --frames      write every frame, one "W H\n" + RGBA block after the other
  *   --props       print the metadata properties after the info line
  * Other modes:
  *   xxvis_dump --damaged <file>...  load and free every file (crash/hang probe)
  *   xxvis_dump --type <file>        print xxfclib's detected file type
+ *   xxvis_dump --type-list <list>   print "type<TAB>path" for every path in <list>
+ *                                   (one path per line, UTF-8; output flushed per file)
  * Exit 0 ok, 1 usage / output error, 2 load failed, 3 no such frame.
  */
 
@@ -43,7 +46,8 @@ static void dump_usage(void)
 {
     fprintf(stderr, "usage: xxvis_dump [--frame N | --compose N] [--frames] [--props] <image> <out.raw> [frame|first|codec]\n"
                     "       xxvis_dump --damaged <file>...\n"
-                    "       xxvis_dump --type <file>\n");
+                    "       xxvis_dump --type <file>\n"
+                    "       xxvis_dump --type-list <list>\n");
 }
 
 static int dump_write(const char *path, const uint8_t *rgba, uint32_t w, uint32_t h, int append)
@@ -74,6 +78,23 @@ int main(int argc, char **argv)
             (void)st;
             xx_image_free(&img);
         }
+        return 0;
+    }
+    if (argc == 3 && strcmp(argv[1], "--type-list") == 0) {
+        static char line[4096];
+        FILE *list = fopen(argv[2], "rb");
+        if (!list) return 1;
+        while (fgets(line, (int)sizeof(line), list)) {
+            size_t n = strlen(line);
+            xx_io_device *dev;
+            while (n && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = 0;
+            if (!n) continue;
+            dev = xx_io_file_open(line, "rb");
+            printf("%s\t%s\n", dev ? xx_format_file_type_to_string(xx_format_get_file_type_device(dev)) : "OPEN_FAILED", line);
+            fflush(stdout);
+            if (dev) xx_io_close(dev);
+        }
+        fclose(list);
         return 0;
     }
     if (argc == 3 && strcmp(argv[1], "--type") == 0) {
@@ -135,19 +156,20 @@ int main(int argc, char **argv)
 
     {
         const xx_image_frame *fr = &img.frames[frame_idx];
+        /* --compose: an animation frame on the logical screen, a still frame at its own size */
+        bool screen = compose && xxvis_is_animation(&img);
         uint32_t cw = img.width ? img.width : img.frames[0].width;
         uint32_t ch = img.height ? img.height : img.frames[0].height;
-        uint32_t ow = compose ? cw : fr->width;
-        uint32_t oh = compose ? ch : fr->height;
+        uint32_t ow = screen ? cw : fr->width;
+        uint32_t oh = screen ? ch : fr->height;
         printf("%s %u %u %u %u %u %d %d %u %u %u %u\n", img.info.codec, ow, oh, (unsigned)img.frame_count,
                img.width, img.height, fr->x, fr->y, fr->delay_ms, fr->dispose,
                img.info.frame_count, (unsigned)img.info.has_alpha);
     }
 
     if (compose) {
-        uint32_t w = img.width ? img.width : img.frames[0].width;
-        uint32_t h = img.height ? img.height : img.frames[0].height;
-        uint8_t *rgba = xxvis_compose_frame(&img, frame_idx);
+        uint32_t w = 0, h = 0;
+        uint8_t *rgba = xxvis_frame_pixels(&img, frame_idx, &w, &h);
         int ok;
         if (!rgba) {
             printf("ERROR compose failed\n");

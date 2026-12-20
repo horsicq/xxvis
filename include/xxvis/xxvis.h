@@ -30,9 +30,27 @@ extern "C" {
 
 const char *xxvis_version(void);
 
-/** Frame @p frame composed onto the logical screen (image->width x height),
- *  replaying earlier frames with their disposal methods (animations), as a new
- *  malloc'ed width * height * 4 RGBA buffer, or NULL. */
+/** true when the frames are an animation to compose on the logical screen:
+ *  image->info.is_animated (set by the animation codecs: GIF, APNG, WebP,
+ *  FLIC, ANI, Aseprite, animated Xcursor, ...), or a single frame placed on a
+ *  larger logical screen.  Still multi-image files (icon sizes, TIFF / DCX /
+ *  MIFF pages, DDS / KTX mipmaps, layers exposed as frames) are not.
+ *  Hand-built animations must set info.is_animated. */
+bool xxvis_is_animation(const xx_image *image);
+
+/** Frame @p frame as it is shown, as a new malloc'ed *width x *height x 4
+ *  RGBA buffer, or NULL: for an animation (xxvis_is_animation) the frame
+ *  composed onto the logical screen, replaying earlier frames with their
+ *  dispose / blend (frames that already hold the whole picture use blend 1
+ *  and come back unchanged); for a still the requested frame unchanged, at its
+ *  own size. */
+uint8_t *xxvis_frame_pixels(const xx_image *image, size_t frame, uint32_t *width, uint32_t *height);
+
+/** Like xxvis_frame_pixels, but always a logical-screen sized buffer
+ *  (image->width x height, or frame 0's size when those are 0): an animation
+ *  frame composed; a still frame unchanged when it has the screen's size and
+ *  no offset, else the frame alone (never blended with other frames) at its
+ *  offset on a transparent screen, clipped.  A new malloc'ed buffer, or NULL. */
 uint8_t *xxvis_compose_frame(const xx_image *image, size_t frame);
 
 /** Scales frame @p frame into @p dst (dst_w * dst_h * 4 RGBA) with an

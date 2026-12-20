@@ -48,12 +48,14 @@ if(XXVIS_BUILD_TESTS)
         target_compile_definitions(xxvis_unit PRIVATE _CRT_SECURE_NO_WARNINGS)
     endif()
     # Test helpers: decode one frame (dump), every frame (dump_frames),
-    # damaged-input driver (damage), raw-codec option probe (raw_options).
+    # damaged-input driver (damage), raw-codec option probe (raw_options),
+    # re-encode with every frame (save_frames).
     add_executable(xxvis_dump tests/dump.c)
     add_executable(xxvis_dump_frames tests/dump_frames.c)
     add_executable(xxvis_damage tests/damage.c)
     add_executable(xxvis_raw_options tests/raw_options.c)
-    foreach(t xxvis_dump xxvis_dump_frames xxvis_damage xxvis_raw_options)
+    add_executable(xxvis_save_frames tests/save_frames.c)
+    foreach(t xxvis_dump xxvis_dump_frames xxvis_damage xxvis_raw_options xxvis_save_frames)
         target_link_libraries(${t} PRIVATE xxvis::xxvis)
         if(MSVC)
             target_compile_definitions(${t} PRIVATE _CRT_SECURE_NO_WARNINGS)
@@ -76,6 +78,13 @@ if(XXVIS_BUILD_TESTS)
         add_test(NAME xxvis.oracle_misc COMMAND ${Python3_EXECUTABLE} -I "${CMAKE_CURRENT_SOURCE_DIR}/tests/oracle_misc.py"
             $<TARGET_FILE:xxvis_dump_frames> "${CMAKE_CURRENT_BINARY_DIR}/oracle_misc")
         set_tests_properties(xxvis.oracle_misc PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1800)
+        add_test(NAME xxvis.oracle_fu_codecs COMMAND ${Python3_EXECUTABLE} -I "${CMAKE_CURRENT_SOURCE_DIR}/tests/oracle_fu_codecs.py"
+            $<TARGET_FILE:xxvis_dump> $<TARGET_FILE:xxvis_save_frames> "${CMAKE_CURRENT_BINARY_DIR}/oracle_fu_codecs")
+        set_tests_properties(xxvis.oracle_fu_codecs PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1800)
+        # xxvis_frame_pixels / xxvis_compose_frame: stills unchanged, animations composed (vs Pillow seek)
+        add_test(NAME xxvis.oracle_compose COMMAND ${Python3_EXECUTABLE} -I "${CMAKE_CURRENT_SOURCE_DIR}/tests/oracle_compose.py"
+            $<TARGET_FILE:xxvis_dump> "${CMAKE_CURRENT_BINARY_DIR}/oracle_compose")
+        set_tests_properties(xxvis.oracle_compose PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 900)
     else()
         add_test(NAME xxvis.unit COMMAND xxvis_unit)
     endif()
