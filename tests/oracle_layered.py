@@ -3,6 +3,7 @@
 """Layered lane oracle: spec-authored pixels, external reader cross-checks, damage.
 Usage: python -I oracle_layered.py <xxvis_dump.exe> <work> [name filter]
 All fixtures use tolerance zero; references never come from xxfclib.
+Exit 77 when the optional Pillow package is not installed.
 """
 import collections
 import importlib
@@ -14,7 +15,13 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from PIL import Image
+try:
+    from PIL import Image
+except ModuleNotFoundError as exc:
+    if exc.name != 'PIL':
+        raise
+    print('Pillow not installed: skipping')
+    raise SystemExit(77)
 from layered_capped import capped, pillow, resource_limited
 
 FFMPEG = r'C:\ProgramData\chocolatey\bin\ffmpeg.exe'

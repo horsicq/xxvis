@@ -80,7 +80,10 @@ if(XXVIS_BUILD_TESTS)
         set_tests_properties(xxvis.oracle PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 600)
         add_test(NAME xxvis.oracle_layered COMMAND ${Python3_EXECUTABLE} -I "${CMAKE_CURRENT_SOURCE_DIR}/tests/oracle_layered.py"
             $<TARGET_FILE:xxvis_dump> "${CMAKE_CURRENT_BINARY_DIR}/oracle_layered")
-        set_tests_properties(xxvis.oracle_layered PROPERTIES TIMEOUT 3600)
+        set_tests_properties(xxvis.oracle_layered PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 3600)
+        add_test(NAME xxvis.oracle_layered_dependencies COMMAND ${Python3_EXECUTABLE} -I
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_oracle_layered_dependencies.py")
+        set_tests_properties(xxvis.oracle_layered_dependencies PROPERTIES TIMEOUT 30)
         add_test(NAME xxvis.oracle_misc COMMAND ${Python3_EXECUTABLE} -I "${CMAKE_CURRENT_SOURCE_DIR}/tests/oracle_misc.py"
             $<TARGET_FILE:xxvis_dump_frames> "${CMAKE_CURRENT_BINARY_DIR}/oracle_misc")
         set_tests_properties(xxvis.oracle_misc PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 1800)
