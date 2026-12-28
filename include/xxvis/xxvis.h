@@ -103,7 +103,9 @@ xx_image_status xxvis_resize(xx_image *image, uint32_t width, uint32_t height, x
 /** Scales to fit inside @p box_w x @p box_h keeping the aspect ratio, then pads
  *  to exactly that size with the image centred (left / top get the smaller
  *  half of an odd padding).  @p background (0xRRGGBBAA) fills the padding;
- *  0 is transparent. */
+ *  0 is transparent. With animation padding, resized frames are composed and
+ *  stored as full-canvas replacement frames, preserving timing and loop count;
+ *  storage can grow to frame_count * box_w * box_h * 4 bytes. */
 xx_image_status xxvis_contain(xx_image *image, uint32_t box_w, uint32_t box_h, uint32_t background, xxvis_resample method);
 
 /** Scales to cover @p box_w x @p box_h keeping the aspect ratio, then crops the

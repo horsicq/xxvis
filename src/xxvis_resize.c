@@ -4,7 +4,7 @@
  * xxvis size operations: resize, contain and cover.
  */
 
-#include "xxvis/xxvis.h"
+#include "xxvis_internal.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -366,6 +366,77 @@ static void xv_commit_resized(xx_image *image, xv_resized_frame *rf, uint32_t ne
     image->height = new_h;
 }
 
+typedef struct xv_padded_animation {
+    xv_resized_frame *frames;
+    uint32_t width, height, pad_x, pad_y;
+    size_t bytes;
+    uint8_t background[4];
+} xv_padded_animation;
+
+static bool xv_pad_composed_frame(const uint8_t *rgba, uint32_t width, uint32_t height, size_t frame, void *user)
+{
+    xv_padded_animation *padding = (xv_padded_animation *)user;
+    xv_resized_frame *out = &padding->frames[frame];
+    out->rgba = (uint8_t *)malloc(padding->bytes);
+    if (!out->rgba) return false;
+    out->width = padding->width;
+    out->height = padding->height;
+    for (size_t p = 0; p < padding->bytes; p += 4) memcpy(out->rgba + p, padding->background, 4);
+    for (uint32_t y = 0; y < height; ++y) {
+        memcpy(out->rgba + ((size_t)(padding->pad_y + y) * padding->width + padding->pad_x) * 4,
+               rgba + (size_t)y * width * 4, (size_t)width * 4);
+    }
+    return true;
+}
+
+/* Replay the resized rectangles before adding padding. Full replacement
+ * frames keep disposal confined to the original content, without extending
+ * the public image model with a second background or disposal rectangle. */
+static xx_image_status xv_build_padded_animation(const xx_image *image, const xv_resized_frame *resized,
+                                                uint32_t fit_w, uint32_t fit_h, uint32_t box_w, uint32_t box_h,
+                                                uint32_t pad_x, uint32_t pad_y, uint32_t background, size_t box_bytes,
+                                                xv_resized_frame **out_frames)
+{
+    xx_image view = *image;
+    xx_image_frame *frames = (xx_image_frame *)calloc(image->frame_count, sizeof(*frames));
+    xv_padded_animation padding = {0};
+    bool ok;
+    padding.frames = (xv_resized_frame *)calloc(image->frame_count, sizeof(*padding.frames));
+    if (!frames || !padding.frames) {
+        free(frames);
+        free(padding.frames);
+        return XX_IMAGE_ERR_MEMORY;
+    }
+    for (size_t i = 0; i < image->frame_count; ++i) {
+        frames[i] = image->frames[i];
+        frames[i].rgba = resized[i].rgba;
+        frames[i].width = resized[i].width;
+        frames[i].height = resized[i].height;
+        frames[i].x = resized[i].x;
+        frames[i].y = resized[i].y;
+    }
+    view.frames = frames;
+    view.width = fit_w;
+    view.height = fit_h;
+    padding.width = box_w;
+    padding.height = box_h;
+    padding.pad_x = pad_x;
+    padding.pad_y = pad_y;
+    padding.bytes = box_bytes;
+    padding.background[0] = (uint8_t)(background >> 24);
+    padding.background[1] = (uint8_t)(background >> 16);
+    padding.background[2] = (uint8_t)(background >> 8);
+    padding.background[3] = (uint8_t)background;
+    ok = xv_for_each_composed_frame(&view, xv_pad_composed_frame, &padding);
+    free(frames);
+    if (!ok) {
+        xv_free_resized(padding.frames, image->frame_count);
+        return XX_IMAGE_ERR_MEMORY;
+    }
+    *out_frames = padding.frames;
+    return XX_IMAGE_OK;
+}
+
 xx_image_status xxvis_resize(xx_image *image, uint32_t width, uint32_t height, xxvis_resample method)
 {
     uint32_t old_w, old_h, new_w, new_h;
@@ -443,10 +514,25 @@ xx_image_status xxvis_contain(xx_image *image, uint32_t box_w, uint32_t box_h, u
     pad_x = (box_w - fit_w) / 2U;
     pad_y = (box_h - fit_h) / 2U;
 
+    if (xxvis_is_animation(image) && fit_w == box_w && fit_h == box_h) return xxvis_resize(image, fit_w, fit_h, method);
+
     if (!xv_rgba_bytes(box_w, box_h, &box_bytes)) return XX_IMAGE_ERR_MEMORY;
 
     st = xv_build_resized(image, fit_w, fit_h, method, &rf);
     if (st != XX_IMAGE_OK) return st;
+
+    if (xxvis_is_animation(image)) {
+        xv_resized_frame *padded = NULL;
+        st = xv_build_padded_animation(image, rf, fit_w, fit_h, box_w, box_h, pad_x, pad_y, background, box_bytes, &padded);
+        xv_free_resized(rf, image->frame_count);
+        if (st != XX_IMAGE_OK) return st;
+        xv_commit_resized(image, padded, box_w, box_h);
+        for (size_t i = 0; i < image->frame_count; ++i) {
+            image->frames[i].dispose = 0;
+            image->frames[i].blend = 1;
+        }
+        return XX_IMAGE_OK;
+    }
 
     if (rf[0].width != box_w || rf[0].height != box_h || rf[0].x != 0 || rf[0].y != 0) {
         size_t total_px = (size_t)box_w * (size_t)box_h;

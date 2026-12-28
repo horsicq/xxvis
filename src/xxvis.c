@@ -4,7 +4,7 @@
  * xxvis: display helpers on top of xxfclib's image model (xx_image.h).
  */
 
-#include "xxvis/xxvis.h"
+#include "xxvis_internal.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -50,7 +50,7 @@ static uint8_t *xv_copy_frame(const xx_image_frame *f)
 }
 
 /* Replays frames 0..frame of an animation onto the logical screen. */
-static uint8_t *xv_compose_animation(const xx_image *img, size_t frame)
+static uint8_t *xv_compose_animation(const xx_image *img, size_t frame, xv_composed_frame_fn callback, void *user)
 {
     uint8_t *canvas;
     uint8_t *prev = NULL;
@@ -105,6 +105,11 @@ static uint8_t *xv_compose_animation(const xx_image *img, size_t frame)
                 }
             }
         }
+        if (callback && !callback(canvas, w, h, k, user)) {
+            free(prev);
+            free(canvas);
+            return NULL;
+        }
         if (k < frame && f->dispose == 2) {
             for (uint32_t y = 0; y < f->height; ++y) {
                 int64_t cy = (int64_t)f->y + y;
@@ -122,6 +127,16 @@ static uint8_t *xv_compose_animation(const xx_image *img, size_t frame)
     return canvas;
 }
 
+bool xv_for_each_composed_frame(const xx_image *image, xv_composed_frame_fn callback, void *user)
+{
+    uint8_t *canvas;
+    if (!image || !image->frame_count || !image->frames || !callback) return false;
+    canvas = xv_compose_animation(image, image->frame_count - 1, callback, user);
+    if (!canvas) return false;
+    free(canvas);
+    return true;
+}
+
 uint8_t *xxvis_frame_pixels(const xx_image *img, size_t frame, uint32_t *width, uint32_t *height)
 {
     uint8_t *rgba;
@@ -129,7 +144,7 @@ uint8_t *xxvis_frame_pixels(const xx_image *img, size_t frame, uint32_t *width, 
     if (!img || frame >= img->frame_count || !img->frames || !width || !height) return NULL;
     if (xxvis_is_animation(img)) {
         xv_screen(img, &w, &h);
-        rgba = xv_compose_animation(img, frame);
+        rgba = xv_compose_animation(img, frame, NULL, NULL);
     } else {
         /* still multi-image file: the requested frame, unchanged */
         w = img->frames[frame].width;
@@ -149,7 +164,7 @@ uint8_t *xxvis_compose_frame(const xx_image *img, size_t frame)
     uint8_t *canvas;
     uint32_t w, h;
     if (!img || frame >= img->frame_count || !img->frames) return NULL;
-    if (xxvis_is_animation(img)) return xv_compose_animation(img, frame);
+    if (xxvis_is_animation(img)) return xv_compose_animation(img, frame, NULL, NULL);
     f = &img->frames[frame];
     xv_screen(img, &w, &h);
     if (f->width == w && f->height == h && !f->x && !f->y) return xv_copy_frame(f);

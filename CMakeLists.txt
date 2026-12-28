@@ -17,6 +17,7 @@ include(cmake/xxvis_deps.cmake)
 add_library(xxvis STATIC
     include/xxvis/xxvis.h
     src/xxvis.c
+    src/xxvis_internal.h
     src/xxvis_resize.c
     src/xxvis_adjust.c
     src/xxvis_draw.c
@@ -40,6 +41,11 @@ endif()
 
 if(XXVIS_BUILD_TESTS)
     enable_testing()
+    add_executable(xxvis_contain_animation tests/test_contain_animation.c)
+    target_link_libraries(xxvis_contain_animation PRIVATE xxvis::xxvis)
+    target_compile_features(xxvis_contain_animation PRIVATE c_std_11)
+    add_test(NAME xxvis.contain_animation COMMAND xxvis_contain_animation)
+    set_tests_properties(xxvis.contain_animation PROPERTIES TIMEOUT 30)
     add_executable(xxvis_unit tests/test_unit.c)
     target_link_libraries(xxvis_unit PRIVATE xxvis::xxvis)
     set_target_properties(xxvis_unit PROPERTIES C_STANDARD 11 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
