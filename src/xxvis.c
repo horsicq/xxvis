@@ -5,6 +5,7 @@
  */
 
 #include "xxvis_internal.h"
+#include "xxfclib/formats/image/xx_image_codec.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -49,6 +50,18 @@ static uint8_t *xv_copy_frame(const xx_image_frame *f)
     return copy;
 }
 
+bool xv_has_alpha(const xx_image *image)
+{
+    /* Keep source transparency keys, and account for alpha added by pixel edits. */
+    if (image->info.has_alpha) return true;
+    for (size_t i = 0; i < image->frame_count; ++i) {
+        const xx_image_frame *f = &image->frames[i];
+        if (!f->rgba || !f->width || !f->height || (uint64_t)f->width * f->height > SIZE_MAX / 4) continue;
+        if (xx_image_frame_has_alpha(f)) return true;
+    }
+    return false;
+}
+
 /* Replays frames 0..frame of an animation onto the logical screen. */
 static uint8_t *xv_compose_animation(const xx_image *img, size_t frame, xv_composed_frame_fn callback, void *user)
 {
@@ -62,7 +75,7 @@ static uint8_t *xv_compose_animation(const xx_image *img, size_t frame, xv_compo
     bytes = (size_t)w * h * 4;
     canvas = (uint8_t *)calloc(1, bytes);
     if (!canvas) return NULL;
-    if (strcmp(img->info.codec, "gif") == 0 && !img->info.has_alpha && img->background) {
+    if (strcmp(img->info.codec, "gif") == 0 && img->background && !xv_has_alpha(img)) {
         background[0] = (uint8_t)(img->background >> 24);
         background[1] = (uint8_t)(img->background >> 16);
         background[2] = (uint8_t)(img->background >> 8);
@@ -189,31 +202,10 @@ uint8_t *xxvis_compose_frame(const xx_image *img, size_t frame)
 bool xxvis_scale_frame(const xx_image *img, size_t frame, uint8_t *dst, uint32_t dw, uint32_t dh)
 {
     const xx_image_frame *f;
-    if (!img || frame >= img->frame_count || !dst || !dw || !dh) return false;
+    if (!img || frame >= img->frame_count || !img->frames || !dst || !dw || !dh || (uint64_t)dw * dh > SIZE_MAX / 4) return false;
     f = &img->frames[frame];
-    for (uint32_t y = 0; y < dh; ++y) {
-        uint32_t y0 = (uint32_t)((uint64_t)y * f->height / dh), y1 = (uint32_t)((uint64_t)(y + 1) * f->height / dh);
-        if (y1 <= y0) y1 = y0 + 1;
-        for (uint32_t x = 0; x < dw; ++x) {
-            uint32_t x0 = (uint32_t)((uint64_t)x * f->width / dw), x1 = (uint32_t)((uint64_t)(x + 1) * f->width / dw);
-            uint64_t s[4] = {0, 0, 0, 0}, cnt = 0, wa = 0;
-            if (x1 <= x0) x1 = x0 + 1;
-            for (uint32_t sy = y0; sy < y1; ++sy)
-                for (uint32_t sx = x0; sx < x1; ++sx) {
-                    const uint8_t *p = f->rgba + ((size_t)sy * f->width + sx) * 4;
-                    s[0] += (uint64_t)p[0] * p[3];
-                    s[1] += (uint64_t)p[1] * p[3];
-                    s[2] += (uint64_t)p[2] * p[3];
-                    wa += p[3];
-                    ++cnt;
-                }
-            {
-                uint8_t *d = dst + ((size_t)y * dw + x) * 4;
-                for (int c = 0; c < 3; ++c) d[c] = (uint8_t)(wa ? (s[c] + wa / 2) / wa : 0);
-                d[3] = (uint8_t)((wa + cnt / 2) / cnt);
-            }
-        }
-    }
+    if (!f->rgba || !f->width || !f->height || (uint64_t)f->width * f->height > SIZE_MAX / 4) return false;
+    xv_resample_box(f->rgba, f->width, f->height, dst, dw, dh);
     return true;
 }
 
@@ -256,8 +248,8 @@ static xx_image_status xv_transform(xx_image *img, xv_kind k)
 {
     uint8_t **bufs;
     int64_t sw, sh;
-    if (!img) return XX_IMAGE_ERR_ARGUMENT;
-    if (k == XV_IDENTITY || !img->frame_count) return XX_IMAGE_OK;
+    if (!img || !img->frame_count || !img->frames) return XX_IMAGE_ERR_ARGUMENT;
+    if (k == XV_IDENTITY) return XX_IMAGE_OK;
     sw = img->width ? img->width : img->frames[0].width;
     sh = img->height ? img->height : img->frames[0].height;
     bufs = (uint8_t **)calloc(img->frame_count, sizeof(*bufs));
@@ -325,56 +317,6 @@ xx_image_status xxvis_apply_orientation(xx_image *image, int orientation)
     static const xv_kind kinds[9] = {XV_IDENTITY, XV_IDENTITY, XV_FLIP_H, XV_ROT180, XV_FLIP_V, XV_TRANSPOSE, XV_ROT90, XV_TRANSVERSE, XV_ROT270};
     if (orientation < 1 || orientation > 8) return XX_IMAGE_ERR_ARGUMENT;
     return xv_transform(image, kinds[orientation]);
-}
-
-xx_image_status xxvis_crop(xx_image *image, uint32_t x, uint32_t y, uint32_t width, uint32_t height)
-{
-    uint8_t **bufs;
-    uint32_t sw, sh;
-    if (!image || !image->frame_count || !width || !height) return XX_IMAGE_ERR_ARGUMENT;
-    sw = image->width ? image->width : image->frames[0].width;
-    sh = image->height ? image->height : image->frames[0].height;
-    if (x >= sw || y >= sh || width > sw - x || height > sh - y) return XX_IMAGE_ERR_ARGUMENT;
-    bufs = (uint8_t **)calloc(image->frame_count, sizeof(*bufs));
-    if (!bufs) return XX_IMAGE_ERR_MEMORY;
-    for (size_t i = 0; i < image->frame_count; ++i) {
-        const xx_image_frame *f = &image->frames[i];
-        int64_t l = f->x > (int64_t)x ? f->x : (int64_t)x, t = f->y > (int64_t)y ? f->y : (int64_t)y;
-        int64_t r = (int64_t)f->x + f->width, b = (int64_t)f->y + f->height;
-        if (r > (int64_t)x + width) r = (int64_t)x + width;
-        if (b > (int64_t)y + height) b = (int64_t)y + height;
-        bufs[i] = (uint8_t *)calloc(r > l && b > t ? (size_t)(r - l) * (size_t)(b - t) : 1, 4);
-        if (!bufs[i]) {
-            for (size_t j = 0; j < i; ++j) free(bufs[j]);
-            free(bufs);
-            return XX_IMAGE_ERR_MEMORY;
-        }
-        if (r > l && b > t)
-            for (int64_t row = t; row < b; ++row)
-                memcpy(bufs[i] + (size_t)(row - t) * (size_t)(r - l) * 4, f->rgba + ((size_t)(row - f->y) * f->width + (size_t)(l - f->x)) * 4, (size_t)(r - l) * 4);
-    }
-    for (size_t i = 0; i < image->frame_count; ++i) {
-        xx_image_frame *f = &image->frames[i];
-        int64_t l = f->x > (int64_t)x ? f->x : (int64_t)x, t = f->y > (int64_t)y ? f->y : (int64_t)y;
-        int64_t r = (int64_t)f->x + f->width, b = (int64_t)f->y + f->height;
-        if (r > (int64_t)x + width) r = (int64_t)x + width;
-        if (b > (int64_t)y + height) b = (int64_t)y + height;
-        free(f->rgba);
-        f->rgba = bufs[i];
-        if (r > l && b > t) {
-            f->width = (uint32_t)(r - l);
-            f->height = (uint32_t)(b - t);
-            f->x = (int32_t)(l - x);
-            f->y = (int32_t)(t - y);
-        } else {
-            f->width = f->height = 1;
-            f->x = f->y = 0;
-        }
-    }
-    free(bufs);
-    image->width = width;
-    image->height = height;
-    return XX_IMAGE_OK;
 }
 
 /* ---- conversion ------------------------------------------------------------ */

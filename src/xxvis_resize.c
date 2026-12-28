@@ -5,6 +5,7 @@
  */
 
 #include "xxvis_internal.h"
+#include "xxfclib/formats/image/xx_image_codec.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -61,16 +62,20 @@ static void xv_write_unpremul(uint8_t *dst, double pr, double pg, double pb, dou
     dst[3] = out_a;
 }
 
+/* floor((position + 0.5) * source / target), without floating rounding. */
+static uint32_t xv_nearest_index(uint32_t position, uint32_t source, uint32_t target)
+{
+    return (uint32_t)(((uint64_t)position * source + source / 2U) / target);
+}
+
 static void xv_resample_nearest(const uint8_t *src, uint32_t sw, uint32_t sh, uint8_t *dst, uint32_t dw, uint32_t dh)
 {
     for (uint32_t dy = 0; dy < dh; ++dy) {
-        double sy_d = floor(((double)dy + 0.5) * (double)sh / (double)dh);
-        uint32_t sy = xv_clamp_idx((int64_t)sy_d, sh);
+        uint32_t sy = xv_nearest_index(dy, sh, dh);
         const uint8_t *srow = src + (size_t)sy * sw * 4U;
         uint8_t *drow = dst + (size_t)dy * dw * 4U;
         for (uint32_t dx = 0; dx < dw; ++dx) {
-            double sx_d = floor(((double)dx + 0.5) * (double)sw / (double)dw);
-            uint32_t sx = xv_clamp_idx((int64_t)sx_d, sw);
+            uint32_t sx = xv_nearest_index(dx, sw, dw);
             memcpy(drow + (size_t)dx * 4U, srow + (size_t)sx * 4U, 4U);
         }
     }
@@ -184,7 +189,7 @@ static void xv_resample_bicubic(const uint8_t *src, uint32_t sw, uint32_t sh, ui
     }
 }
 
-static void xv_resample_box(const uint8_t *src, uint32_t sw, uint32_t sh, uint8_t *dst, uint32_t dw, uint32_t dh)
+void xv_resample_box(const uint8_t *src, uint32_t sw, uint32_t sh, uint8_t *dst, uint32_t dw, uint32_t dh)
 {
     if (dw >= sw && dh >= sh) {
         xv_resample_nearest(src, sw, sh, dst, dw, dh);
@@ -192,57 +197,53 @@ static void xv_resample_box(const uint8_t *src, uint32_t sw, uint32_t sh, uint8_
     }
 
     for (uint32_t dy = 0; dy < dh; ++dy) {
-        double y0, y1;
+        uint64_t y0 = 0, y1 = 0;
         uint32_t sy0, sy1;
         bool y_nearest = (dh >= sh);
 
         if (y_nearest) {
-            sy0 = xv_clamp_idx((int64_t)floor(((double)dy + 0.5) * (double)sh / (double)dh), sh);
+            sy0 = xv_nearest_index(dy, sh, dh);
             sy1 = sy0 + 1U;
-            y0 = (double)sy0;
-            y1 = (double)sy1;
         } else {
-            y0 = (double)dy * (double)sh / (double)dh;
-            y1 = (dy + 1U == dh) ? (double)sh : (double)(dy + 1U) * (double)sh / (double)dh;
-            sy0 = (uint32_t)floor(y0);
-            sy1 = (uint32_t)ceil(y1);
-            if (sy1 > sh) sy1 = sh;
-            if (sy1 <= sy0) sy1 = sy0 + 1U;
+            /* Source pixels span dh units, destination pixels sh units.
+             * Integer intersections retain exact halves on either edge. */
+            y0 = (uint64_t)dy * sh;
+            y1 = (uint64_t)(dy + 1U) * sh;
+            sy0 = (uint32_t)(y0 / dh);
+            sy1 = (uint32_t)(y1 / dh + (y1 % dh != 0));
         }
 
         for (uint32_t dx = 0; dx < dw; ++dx) {
-            double x0, x1;
+            uint64_t x0 = 0, x1 = 0;
             uint32_t sx0, sx1;
             bool x_nearest = (dw >= sw);
             double pr = 0.0, pg = 0.0, pb = 0.0, pa = 0.0, wsum = 0.0;
 
             if (x_nearest) {
-                sx0 = xv_clamp_idx((int64_t)floor(((double)dx + 0.5) * (double)sw / (double)dw), sw);
+                sx0 = xv_nearest_index(dx, sw, dw);
                 sx1 = sx0 + 1U;
-                x0 = (double)sx0;
-                x1 = (double)sx1;
             } else {
-                x0 = (double)dx * (double)sw / (double)dw;
-                x1 = (dx + 1U == dw) ? (double)sw : (double)(dx + 1U) * (double)sw / (double)dw;
-                sx0 = (uint32_t)floor(x0);
-                sx1 = (uint32_t)ceil(x1);
-                if (sx1 > sw) sx1 = sw;
-                if (sx1 <= sx0) sx1 = sx0 + 1U;
+                x0 = (uint64_t)dx * sw;
+                x1 = (uint64_t)(dx + 1U) * sw;
+                sx0 = (uint32_t)(x0 / dw);
+                sx1 = (uint32_t)(x1 / dw + (x1 % dw != 0));
             }
 
             for (uint32_t sy = sy0; sy < sy1; ++sy) {
-                double wy = y_nearest ? 1.0 : (((double)(sy + 1U) < y1 ? (double)(sy + 1U) : y1) - ((double)sy > y0 ? (double)sy : y0));
+                uint64_t top = (uint64_t)sy * dh, bottom = (uint64_t)(sy + 1U) * dh;
+                double wy = y_nearest ? 1.0 : (double)((bottom < y1 ? bottom : y1) - (top > y0 ? top : y0));
                 const uint8_t *row;
                 if (wy <= 0.0) continue;
                 row = src + (size_t)sy * sw * 4U;
                 for (uint32_t sx = sx0; sx < sx1; ++sx) {
-                    double wx = x_nearest ? 1.0 : (((double)(sx + 1U) < x1 ? (double)(sx + 1U) : x1) - ((double)sx > x0 ? (double)sx : x0));
+                    uint64_t left = (uint64_t)sx * dw, right = (uint64_t)(sx + 1U) * dw;
+                    double wx = x_nearest ? 1.0 : (double)((right < x1 ? right : x1) - (left > x0 ? left : x0));
                     double w, a;
                     const uint8_t *p;
                     if (wx <= 0.0) continue;
                     w = wx * wy;
                     p = row + (size_t)sx * 4U;
-                    a = (double)p[3] / 255.0;
+                    a = p[3];
                     pr += w * p[0] * a;
                     pg += w * p[1] * a;
                     pb += w * p[2] * a;
@@ -251,13 +252,18 @@ static void xv_resample_box(const uint8_t *src, uint32_t sw, uint32_t sh, uint8_
                 }
             }
 
-            if (wsum > 0.0) {
-                pr /= wsum;
-                pg /= wsum;
-                pb /= wsum;
-                pa /= wsum;
+            {
+                uint8_t *out = dst + ((size_t)dy * dw + dx) * 4U;
+                uint8_t alpha = xv_clamp_u8(pa / wsum);
+                if (!alpha) {
+                    memset(out, 0, 4);
+                } else {
+                    out[0] = xv_clamp_u8(pr / pa);
+                    out[1] = xv_clamp_u8(pg / pa);
+                    out[2] = xv_clamp_u8(pb / pa);
+                    out[3] = alpha;
+                }
             }
-            xv_write_unpremul(dst + ((size_t)dy * dw + dx) * 4U, pr, pg, pb, pa);
         }
     }
 }
@@ -283,7 +289,11 @@ typedef struct xv_resized_frame {
     uint32_t height;
     int32_t x;
     int32_t y;
+    bool composed;
 } xv_resized_frame;
+
+static xx_image_status xv_keep_background(const xx_image *image, uint32_t width, uint32_t height,
+                                          bool opaque_gif, xv_resized_frame **frames);
 
 static void xv_free_resized(xv_resized_frame *rf, size_t count)
 {
@@ -301,12 +311,67 @@ static xx_image_status xv_validate_frames(const xx_image *image)
     return XX_IMAGE_OK;
 }
 
-static xx_image_status xv_build_resized(const xx_image *image, uint32_t new_w, uint32_t new_h, xxvis_resample method, xv_resized_frame **out_frames)
+/* First destination centre whose selected source pixel is at/after edge. */
+static uint32_t xv_nearest_edge(int64_t edge, uint32_t source, uint32_t target)
+{
+    if (edge <= 0) return 0;
+    if ((uint64_t)edge >= source) return target;
+    return (uint32_t)(((uint64_t)edge * target + (source - 1U) / 2U) / source);
+}
+
+static bool xv_opaque_gif(const xx_image *image)
+{
+    return strcmp(image->info.codec, "gif") == 0 && image->background && !xv_has_alpha(image);
+}
+
+static xx_image_status xv_empty_patch(xv_resized_frame *out, uint32_t screen_width, uint8_t alpha)
+{
+    out->width = out->height = 1;
+    out->x = screen_width <= INT32_MAX ? (int32_t)screen_width : -1;
+    out->y = 0;
+    out->rgba = (uint8_t *)calloc(4, 1);
+    if (!out->rgba) return XX_IMAGE_ERR_MEMORY;
+    out->rgba[3] = alpha;
+    return XX_IMAGE_OK;
+}
+
+static xx_image_status xv_nearest_patch(const xx_image_frame *frame, uint32_t old_w, uint32_t old_h,
+                                       uint32_t new_w, uint32_t new_h, uint8_t empty_alpha, xv_resized_frame *out)
+{
+    uint32_t left = xv_nearest_edge(frame->x, old_w, new_w);
+    uint32_t top = xv_nearest_edge(frame->y, old_h, new_h);
+    uint32_t right = xv_nearest_edge((int64_t)frame->x + frame->width, old_w, new_w);
+    uint32_t bottom = xv_nearest_edge((int64_t)frame->y + frame->height, old_h, new_h);
+    size_t bytes;
+    if (left == right || top == bottom) return xv_empty_patch(out, new_w, empty_alpha);
+    if (!xv_rgba_bytes(frame->width, frame->height, &bytes)) return XX_IMAGE_ERR_ARGUMENT;
+    out->x = (int32_t)left;
+    out->y = (int32_t)top;
+    out->width = right - left;
+    out->height = bottom - top;
+    if (!xv_rgba_bytes(out->width, out->height, &bytes)) return XX_IMAGE_ERR_MEMORY;
+    out->rgba = (uint8_t *)malloc(bytes);
+    if (!out->rgba) return XX_IMAGE_ERR_MEMORY;
+    for (uint32_t y = top; y < bottom; ++y) {
+        size_t sy = (size_t)((int64_t)xv_nearest_index(y, old_h, new_h) - frame->y);
+        for (uint32_t x = left; x < right; ++x) {
+            size_t sx = (size_t)((int64_t)xv_nearest_index(x, old_w, new_w) - frame->x);
+            memcpy(out->rgba + ((size_t)(y - top) * out->width + x - left) * 4U,
+                   frame->rgba + (sy * frame->width + sx) * 4U, 4U);
+        }
+    }
+    return XX_IMAGE_OK;
+}
+
+static xx_image_status xv_build_resized(const xx_image *image, uint32_t new_w, uint32_t new_h,
+                                        xxvis_resample method, bool opaque_gif, xv_resized_frame **out_frames)
 {
     uint32_t old_w = image->width ? image->width : image->frames[0].width;
     uint32_t old_h = image->height ? image->height : image->frames[0].height;
     double sx, sy;
     xv_resized_frame *rf;
+    bool nearest_animation = method == XXVIS_RESAMPLE_NEAREST && xxvis_is_animation(image);
+    uint8_t empty_alpha = opaque_gif ? 255 : 0;
 
     if (!old_w || !old_h) return XX_IMAGE_ERR_ARGUMENT;
     sx = (double)new_w / (double)old_w;
@@ -317,6 +382,14 @@ static xx_image_status xv_build_resized(const xx_image *image, uint32_t new_w, u
 
     for (size_t i = 0; i < image->frame_count; ++i) {
         const xx_image_frame *f = &image->frames[i];
+        if (nearest_animation) {
+            xx_image_status st = xv_nearest_patch(f, old_w, old_h, new_w, new_h, empty_alpha, &rf[i]);
+            if (st != XX_IMAGE_OK) {
+                xv_free_resized(rf, image->frame_count);
+                return st;
+            }
+            continue;
+        }
         double fw_d = round((double)f->width * sx);
         double fh_d = round((double)f->height * sy);
         double fx_d = round((double)f->x * sx);
@@ -346,6 +419,13 @@ static xx_image_status xv_build_resized(const xx_image *image, uint32_t new_w, u
         xv_resample_frame(f->rgba, f->width, f->height, rf[i].rgba, rf[i].width, rf[i].height, method);
     }
 
+    if (nearest_animation) {
+        xx_image_status st = xv_keep_background(image, new_w, new_h, opaque_gif, &rf);
+        if (st != XX_IMAGE_OK) {
+            xv_free_resized(rf, image->frame_count);
+            return st;
+        }
+    }
     *out_frames = rf;
     return XX_IMAGE_OK;
 }
@@ -360,6 +440,10 @@ static void xv_commit_resized(xx_image *image, xv_resized_frame *rf, uint32_t ne
         f->height = rf[i].height;
         f->x = rf[i].x;
         f->y = rf[i].y;
+        if (rf[i].composed) {
+            f->dispose = 0;
+            f->blend = 1;
+        }
     }
     free(rf);
     image->width = new_w;
@@ -381,6 +465,7 @@ static bool xv_pad_composed_frame(const uint8_t *rgba, uint32_t width, uint32_t 
     if (!out->rgba) return false;
     out->width = padding->width;
     out->height = padding->height;
+    out->composed = true;
     for (size_t p = 0; p < padding->bytes; p += 4) memcpy(out->rgba + p, padding->background, 4);
     for (uint32_t y = 0; y < height; ++y) {
         memcpy(out->rgba + ((size_t)(padding->pad_y + y) * padding->width + padding->pad_x) * 4,
@@ -414,6 +499,10 @@ static xx_image_status xv_build_padded_animation(const xx_image *image, const xv
         frames[i].height = resized[i].height;
         frames[i].x = resized[i].x;
         frames[i].y = resized[i].y;
+        if (resized[i].composed) {
+            frames[i].dispose = 0;
+            frames[i].blend = 1;
+        }
     }
     view.frames = frames;
     view.width = fit_w;
@@ -437,11 +526,103 @@ static xx_image_status xv_build_padded_animation(const xx_image *image, const xv
     return XX_IMAGE_OK;
 }
 
+static bool xv_resized_has_alpha(const xx_image *image, const xv_resized_frame *frames)
+{
+    if (image->info.has_alpha) return true;
+    for (size_t i = 0; i < image->frame_count; ++i) {
+        xx_image_frame frame = {0};
+        frame.width = frames[i].width;
+        frame.height = frames[i].height;
+        frame.rgba = frames[i].rgba;
+        if (xx_image_frame_has_alpha(&frame)) return true;
+    }
+    return false;
+}
+
+/* Sampling or cropping can remove the last alpha pixel from an edited GIF.
+ * Preserve its transparent playback background without changing source metadata.
+ * Replay only the target-sized patches; the original canvas may be huge. */
+static xx_image_status xv_keep_background(const xx_image *image, uint32_t width, uint32_t height,
+                                          bool opaque_gif, xv_resized_frame **frames)
+{
+    xx_image view;
+    xv_resized_frame *composed = NULL;
+    size_t bytes;
+    xx_image_status st;
+    if (strcmp(image->info.codec, "gif") != 0 || !image->background || image->info.has_alpha || opaque_gif) return XX_IMAGE_OK;
+    if (xv_resized_has_alpha(image, *frames)) return XX_IMAGE_OK;
+    if (!xv_rgba_bytes(width, height, &bytes)) return XX_IMAGE_ERR_MEMORY;
+    view = *image;
+    view.info.has_alpha = true;
+    st = xv_build_padded_animation(&view, *frames, width, height, width, height, 0, 0, 0, bytes, &composed);
+    if (st != XX_IMAGE_OK) return st;
+    xv_free_resized(*frames, image->frame_count);
+    *frames = composed;
+    return XX_IMAGE_OK;
+}
+
+static xx_image_status xv_crop_patch(const xv_resized_frame *frame, uint32_t x, uint32_t y,
+                                    uint32_t width, uint32_t height, bool animation, uint8_t empty_alpha,
+                                    xv_resized_frame *out)
+{
+    int64_t l = frame->x > (int64_t)x ? frame->x : (int64_t)x;
+    int64_t t = frame->y > (int64_t)y ? frame->y : (int64_t)y;
+    int64_t r = (int64_t)frame->x + frame->width, b = (int64_t)frame->y + frame->height;
+    size_t bytes;
+    out->composed = frame->composed;
+    if (r > (int64_t)x + width) r = (int64_t)x + width;
+    if (b > (int64_t)y + height) b = (int64_t)y + height;
+    if (r <= l || b <= t) {
+        xx_image_status st = xv_empty_patch(out, width, animation ? empty_alpha : 0);
+        if (!animation) out->x = 0;
+        return st;
+    }
+    out->width = (uint32_t)(r - l); out->height = (uint32_t)(b - t);
+    out->x = (int32_t)(l - x); out->y = (int32_t)(t - y);
+    if (!xv_rgba_bytes(out->width, out->height, &bytes)) return XX_IMAGE_ERR_MEMORY;
+    out->rgba = (uint8_t *)malloc(bytes);
+    if (!out->rgba) return XX_IMAGE_ERR_MEMORY;
+    for (int64_t row = t; row < b; ++row)
+        memcpy(out->rgba + (size_t)(row - t) * out->width * 4,
+               frame->rgba + ((size_t)(row - frame->y) * frame->width + (size_t)(l - frame->x)) * 4,
+               (size_t)out->width * 4);
+    return XX_IMAGE_OK;
+}
+
+xx_image_status xxvis_crop(xx_image *image, uint32_t x, uint32_t y, uint32_t width, uint32_t height)
+{
+    xv_resized_frame *cropped;
+    uint32_t sw, sh;
+    bool animation, opaque_gif;
+    xx_image_status st = xv_validate_frames(image);
+    if (st != XX_IMAGE_OK) return st;
+    sw = image->width ? image->width : image->frames[0].width;
+    sh = image->height ? image->height : image->frames[0].height;
+    if (!width || !height || x >= sw || y >= sh || width > sw - x || height > sh - y) return XX_IMAGE_ERR_ARGUMENT;
+    animation = xxvis_is_animation(image);
+    opaque_gif = animation && xv_opaque_gif(image);
+    cropped = (xv_resized_frame *)calloc(image->frame_count, sizeof(*cropped));
+    if (!cropped) return XX_IMAGE_ERR_MEMORY;
+    for (size_t i = 0; i < image->frame_count; ++i) {
+        const xx_image_frame *f = &image->frames[i];
+        xv_resized_frame source = {f->rgba, f->width, f->height, f->x, f->y, false};
+        st = xv_crop_patch(&source, x, y, width, height, animation, opaque_gif ? 255 : 0, &cropped[i]);
+        if (st != XX_IMAGE_OK) { xv_free_resized(cropped, image->frame_count); return st; }
+    }
+    if (animation) {
+        st = xv_keep_background(image, width, height, opaque_gif, &cropped);
+        if (st != XX_IMAGE_OK) { xv_free_resized(cropped, image->frame_count); return st; }
+    }
+    xv_commit_resized(image, cropped, width, height);
+    return XX_IMAGE_OK;
+}
+
 xx_image_status xxvis_resize(xx_image *image, uint32_t width, uint32_t height, xxvis_resample method)
 {
     uint32_t old_w, old_h, new_w, new_h;
     xv_resized_frame *rf = NULL;
     xx_image_status st;
+    bool opaque_gif;
 
     st = xv_validate_frames(image);
     if (st != XX_IMAGE_OK) return st;
@@ -474,7 +655,8 @@ xx_image_status xxvis_resize(xx_image *image, uint32_t width, uint32_t height, x
         return XX_IMAGE_OK;
     }
 
-    st = xv_build_resized(image, new_w, new_h, method, &rf);
+    opaque_gif = method == XXVIS_RESAMPLE_NEAREST && xxvis_is_animation(image) && xv_opaque_gif(image);
+    st = xv_build_resized(image, new_w, new_h, method, opaque_gif, &rf);
     if (st != XX_IMAGE_OK) return st;
     xv_commit_resized(image, rf, new_w, new_h);
     return XX_IMAGE_OK;
@@ -484,10 +666,10 @@ xx_image_status xxvis_contain(xx_image *image, uint32_t box_w, uint32_t box_h, u
 {
     uint32_t old_w, old_h, fit_w, fit_h, pad_x, pad_y;
     xv_resized_frame *rf = NULL;
-    uint8_t *padded0 = NULL;
     size_t box_bytes = 0;
     uint8_t bg[4];
     xx_image_status st;
+    bool opaque_gif;
 
     st = xv_validate_frames(image);
     if (st != XX_IMAGE_OK) return st;
@@ -518,7 +700,8 @@ xx_image_status xxvis_contain(xx_image *image, uint32_t box_w, uint32_t box_h, u
 
     if (!xv_rgba_bytes(box_w, box_h, &box_bytes)) return XX_IMAGE_ERR_MEMORY;
 
-    st = xv_build_resized(image, fit_w, fit_h, method, &rf);
+    opaque_gif = method == XXVIS_RESAMPLE_NEAREST && xxvis_is_animation(image) && xv_opaque_gif(image);
+    st = xv_build_resized(image, fit_w, fit_h, method, opaque_gif, &rf);
     if (st != XX_IMAGE_OK) return st;
 
     if (xxvis_is_animation(image)) {
@@ -534,10 +717,12 @@ xx_image_status xxvis_contain(xx_image *image, uint32_t box_w, uint32_t box_h, u
         return XX_IMAGE_OK;
     }
 
-    if (rf[0].width != box_w || rf[0].height != box_h || rf[0].x != 0 || rf[0].y != 0) {
+    for (size_t i = 0; i < image->frame_count; ++i) {
+        uint8_t *padded;
+        if (rf[i].width == box_w && rf[i].height == box_h && rf[i].x == 0 && rf[i].y == 0 && !pad_x && !pad_y) continue;
         size_t total_px = (size_t)box_w * (size_t)box_h;
-        padded0 = (uint8_t *)malloc(box_bytes);
-        if (!padded0) {
+        padded = (uint8_t *)malloc(box_bytes);
+        if (!padded) {
             xv_free_resized(rf, image->frame_count);
             return XX_IMAGE_ERR_MEMORY;
         }
@@ -546,46 +731,35 @@ xx_image_status xxvis_contain(xx_image *image, uint32_t box_w, uint32_t box_h, u
         bg[2] = (uint8_t)(background >> 8);
         bg[3] = (uint8_t)background;
         if (background == 0) {
-            memset(padded0, 0, box_bytes);
+            memset(padded, 0, box_bytes);
         } else {
-            for (size_t p = 0; p < total_px; ++p) memcpy(padded0 + p * 4U, bg, 4U);
+            for (size_t p = 0; p < total_px; ++p) memcpy(padded + p * 4U, bg, 4U);
         }
 
         {
-            int64_t ox = (int64_t)pad_x + rf[0].x;
-            int64_t oy = (int64_t)pad_y + rf[0].y;
+            int64_t ox = (int64_t)pad_x + rf[i].x;
+            int64_t oy = (int64_t)pad_y + rf[i].y;
             int64_t l = ox > 0 ? ox : 0;
             int64_t t = oy > 0 ? oy : 0;
-            int64_t r = ox + (int64_t)rf[0].width;
-            int64_t b = oy + (int64_t)rf[0].height;
+            int64_t r = ox + (int64_t)rf[i].width;
+            int64_t b = oy + (int64_t)rf[i].height;
             if (r > (int64_t)box_w) r = (int64_t)box_w;
             if (b > (int64_t)box_h) b = (int64_t)box_h;
             if (r > l && b > t) {
                 for (int64_t row = t; row < b; ++row) {
-                    memcpy(padded0 + ((size_t)row * box_w + (size_t)l) * 4U,
-                           rf[0].rgba + ((size_t)(row - oy) * rf[0].width + (size_t)(l - ox)) * 4U,
+                    memcpy(padded + ((size_t)row * box_w + (size_t)l) * 4U,
+                           rf[i].rgba + ((size_t)(row - oy) * rf[i].width + (size_t)(l - ox)) * 4U,
                            (size_t)(r - l) * 4U);
                 }
             }
         }
 
-        free(rf[0].rgba);
-        rf[0].rgba = padded0;
-        rf[0].width = box_w;
-        rf[0].height = box_h;
-        rf[0].x = 0;
-        rf[0].y = 0;
-    }
-
-    for (size_t i = 1; i < image->frame_count; ++i) {
-        int64_t nx = (int64_t)rf[i].x + (int64_t)pad_x;
-        int64_t ny = (int64_t)rf[i].y + (int64_t)pad_y;
-        if (nx < INT32_MIN || nx > INT32_MAX || ny < INT32_MIN || ny > INT32_MAX) {
-            xv_free_resized(rf, image->frame_count);
-            return XX_IMAGE_ERR_ARGUMENT;
-        }
-        rf[i].x = (int32_t)nx;
-        rf[i].y = (int32_t)ny;
+        free(rf[i].rgba);
+        rf[i].rgba = padded;
+        rf[i].width = box_w;
+        rf[i].height = box_h;
+        rf[i].x = 0;
+        rf[i].y = 0;
     }
 
     xv_commit_resized(image, rf, box_w, box_h);
@@ -598,6 +772,8 @@ xx_image_status xxvis_cover(xx_image *image, uint32_t box_w, uint32_t box_h, xxv
     xv_resized_frame *rf = NULL;
     xv_resized_frame *cropped = NULL;
     xx_image_status st;
+    bool animation, nearest_animation, opaque_gif;
+    uint8_t empty_alpha;
 
     st = xv_validate_frames(image);
     if (st != XX_IMAGE_OK) return st;
@@ -608,6 +784,9 @@ xx_image_status xxvis_cover(xx_image *image, uint32_t box_w, uint32_t box_h, xxv
     old_w = image->width ? image->width : image->frames[0].width;
     old_h = image->height ? image->height : image->frames[0].height;
     if (!old_w || !old_h) return XX_IMAGE_ERR_ARGUMENT;
+    animation = xxvis_is_animation(image);
+    nearest_animation = method == XXVIS_RESAMPLE_NEAREST && animation;
+    opaque_gif = animation && xv_opaque_gif(image);
 
     if ((uint64_t)old_w * box_h >= (uint64_t)box_w * old_h) {
         double rw = round((double)box_h * (double)old_w / (double)old_h);
@@ -624,7 +803,7 @@ xx_image_status xxvis_cover(xx_image *image, uint32_t box_w, uint32_t box_h, xxv
     crop_x = (cov_w - box_w) / 2U;
     crop_y = (cov_h - box_h) / 2U;
 
-    st = xv_build_resized(image, cov_w, cov_h, method, &rf);
+    st = xv_build_resized(image, cov_w, cov_h, method, opaque_gif, &rf);
     if (st != XX_IMAGE_OK) return st;
 
     if (cov_w == box_w && cov_h == box_h) {
@@ -638,51 +817,25 @@ xx_image_status xxvis_cover(xx_image *image, uint32_t box_w, uint32_t box_h, xxv
         return XX_IMAGE_ERR_MEMORY;
     }
 
+    if (animation && !nearest_animation && !opaque_gif && strcmp(image->info.codec, "gif") == 0 && image->background)
+        opaque_gif = !xv_resized_has_alpha(image, rf);
+    empty_alpha = opaque_gif ? 255 : 0;
     for (size_t i = 0; i < image->frame_count; ++i) {
-        const xv_resized_frame *f = &rf[i];
-        int64_t l = f->x > (int64_t)crop_x ? f->x : (int64_t)crop_x;
-        int64_t t = f->y > (int64_t)crop_y ? f->y : (int64_t)crop_y;
-        int64_t r = (int64_t)f->x + f->width;
-        int64_t b = (int64_t)f->y + f->height;
-        size_t bytes = 0;
-
-        if (r > (int64_t)crop_x + box_w) r = (int64_t)crop_x + box_w;
-        if (b > (int64_t)crop_y + box_h) b = (int64_t)crop_y + box_h;
-
-        if (r > l && b > t) {
-            cropped[i].width = (uint32_t)(r - l);
-            cropped[i].height = (uint32_t)(b - t);
-            cropped[i].x = (int32_t)(l - (int64_t)crop_x);
-            cropped[i].y = (int32_t)(t - (int64_t)crop_y);
-        } else {
-            cropped[i].width = 1U;
-            cropped[i].height = 1U;
-            cropped[i].x = 0;
-            cropped[i].y = 0;
-        }
-
-        if (!xv_rgba_bytes(cropped[i].width, cropped[i].height, &bytes)) {
-            xv_free_resized(cropped, i);
+        st = xv_crop_patch(&rf[i], crop_x, crop_y, box_w, box_h, animation, empty_alpha, &cropped[i]);
+        if (st != XX_IMAGE_OK) {
+            xv_free_resized(cropped, image->frame_count);
             xv_free_resized(rf, image->frame_count);
-            return XX_IMAGE_ERR_MEMORY;
-        }
-        cropped[i].rgba = (uint8_t *)calloc(bytes, 1U);
-        if (!cropped[i].rgba) {
-            xv_free_resized(cropped, i);
-            xv_free_resized(rf, image->frame_count);
-            return XX_IMAGE_ERR_MEMORY;
-        }
-
-        if (r > l && b > t) {
-            for (int64_t row = t; row < b; ++row) {
-                memcpy(cropped[i].rgba + (size_t)(row - t) * cropped[i].width * 4U,
-                       f->rgba + ((size_t)(row - f->y) * f->width + (size_t)(l - f->x)) * 4U,
-                       (size_t)(r - l) * 4U);
-            }
+            return st;
         }
     }
-
     xv_free_resized(rf, image->frame_count);
+    if (animation) {
+        st = xv_keep_background(image, box_w, box_h, opaque_gif, &cropped);
+        if (st != XX_IMAGE_OK) {
+            xv_free_resized(cropped, image->frame_count);
+            return st;
+        }
+    }
     xv_commit_resized(image, cropped, box_w, box_h);
     return XX_IMAGE_OK;
 }

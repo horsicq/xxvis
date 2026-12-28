@@ -53,13 +53,20 @@ uint8_t *xxvis_frame_pixels(const xx_image *image, size_t frame, uint32_t *width
  *  offset on a transparent screen, clipped.  A new malloc'ed buffer, or NULL. */
 uint8_t *xxvis_compose_frame(const xx_image *image, size_t frame);
 
-/** Scales frame @p frame into @p dst (dst_w * dst_h * 4 RGBA) with an
- *  alpha-weighted box filter when shrinking and nearest neighbour when
- *  enlarging. */
+/** Scales the stored pixels of frame @p frame into @p dst (dst_w * dst_h * 4
+ *  RGBA). Each shrinking axis uses area-weighted, premultiplied-alpha BOX;
+ *  unchanged/enlarging axes use pixel-centred nearest neighbours, as in
+ *  XXVIS_RESAMPLE_BOX. Frame offsets and animation composition are not applied.
+ *  Returns false for an unavailable frame or invalid dimensions/buffers. */
 bool xxvis_scale_frame(const xx_image *image, size_t frame, uint8_t *dst, uint32_t dst_w, uint32_t dst_h);
 
 /* ---- in-place transforms ----------------------------------------------------
- * They change every frame, the logical screen (width / height), the frame
+ * Pixel edits (transforms, size changes, adjustments and text drawing) require
+ * at least one decoded frame. Metadata-only images from xx_image_inspect_*
+ * return XX_IMAGE_ERR_ARGUMENT, including for no-op parameters. Decode with
+ * xx_image_load_* before editing.
+ *
+ * Transforms change every frame, the logical screen (width / height), the frame
  * offsets of animations and the resolution (dpi x / y), so the image stays
  * consistent.  On failure the image is left unchanged.  Properties and the
  * source bytes are not touched. */
@@ -74,7 +81,12 @@ xx_image_status xxvis_flip(xx_image *image, bool horizontal);
 
 /** Keeps the rectangle (x, y, width, height) of the logical screen.  The
  *  rectangle must lie inside it and be non-empty.  Frames are cut to it; a
- *  frame entirely outside becomes a 1 x 1 transparent frame at (0, 0). */
+ *  fully excluded animation update becomes a 1 x 1 no-op outside the screen,
+ *  retaining its timing and controls. Its alpha preserves GIF background
+ *  selection. If cropping removes the last stored GIF transparency, playback
+ *  may be baked into full-screen replacement frames without changing source
+ *  metadata. Storage can then grow to frame_count * width * height * 4 bytes.
+ *  A fully excluded still-image page remains a transparent 1 x 1 at (0, 0). */
 xx_image_status xxvis_crop(xx_image *image, uint32_t x, uint32_t y, uint32_t width, uint32_t height);
 
 /** Applies an EXIF / TIFF Orientation value (1..8) so the image looks the way
@@ -84,9 +96,17 @@ xx_image_status xxvis_crop(xx_image *image, uint32_t x, uint32_t y, uint32_t wid
 xx_image_status xxvis_apply_orientation(xx_image *image, int orientation);
 
 /* ---- size -------------------------------------------------------------------
- * Every frame is scaled by the same factors as the logical screen; frame
- * offsets are scaled and rounded.  Alpha is handled premultiplied, so
- * transparent pixels never bleed their colour into neighbours. */
+ * Frame rectangles use the logical screen's scale factors. Alpha is handled
+ * premultiplied, so
+ * transparent pixels never bleed their colour into neighbours.
+ * Nearest-neighbour animations use the logical screen's pixel-centre grid
+ * for both patch bounds and pixel selection, clipped to that screen. A patch
+ * sampled nowhere becomes a 1 x 1 no-op at (screen width, 0), retaining its
+ * timing and controls. If GIF sampling removes its last stored transparency,
+ * playback may be baked into full-screen replacement frames to retain the
+ * original background without editing source metadata; storage can then grow
+ * to frame_count * width * height * 4 bytes. Other images and filters scale
+ * and round each frame's size and offsets individually. */
 
 typedef enum xxvis_resample {
     XXVIS_RESAMPLE_NEAREST = 0, /* nearest neighbour */
@@ -103,13 +123,16 @@ xx_image_status xxvis_resize(xx_image *image, uint32_t width, uint32_t height, x
 /** Scales to fit inside @p box_w x @p box_h keeping the aspect ratio, then pads
  *  to exactly that size with the image centred (left / top get the smaller
  *  half of an odd padding).  @p background (0xRRGGBBAA) fills the padding;
- *  0 is transparent. With animation padding, resized frames are composed and
- *  stored as full-canvas replacement frames, preserving timing and loop count;
- *  storage can grow to frame_count * box_w * box_h * 4 bytes. */
+ *  0 is transparent. Each independent still page is padded separately.
+ *  With animation padding, resized frames are composed and
+ *  stored as full-canvas replacement frames, preserving timing and loop count.
+ *  Storage for stills and animations can grow to
+ *  frame_count * box_w * box_h * 4 bytes. */
 xx_image_status xxvis_contain(xx_image *image, uint32_t box_w, uint32_t box_h, uint32_t background, xxvis_resample method);
 
 /** Scales to cover @p box_w x @p box_h keeping the aspect ratio, then crops the
- *  centre to exactly that size (left / top lose the smaller half). */
+ *  centre to exactly that size (left / top lose the smaller half). Excluded
+ *  animation updates follow xxvis_crop's no-op and GIF-background rules. */
 xx_image_status xxvis_cover(xx_image *image, uint32_t box_w, uint32_t box_h, xxvis_resample method);
 
 /* ---- pixel adjustments --------------------------------------------------------
@@ -125,7 +148,9 @@ xx_image_status xxvis_invert(xx_image *image);
  *  threshold at 128) and f = (100 + contrast) / 100 otherwise. */
 xx_image_status xxvis_brightness_contrast(xx_image *image, int brightness, int contrast);
 
-/** alpha' = alpha * percent / 100, @p percent 0..100. */
+/** alpha' = alpha * percent / 100, @p percent 0..100.
+ *  Source encoding info stays unchanged. GIF composition also considers the
+ *  current pixels' alpha when choosing its initial and disposal background. */
 xx_image_status xxvis_opacity(xx_image *image, int percent);
 
 /** HSL adjustment: hue rotation in degrees (-180..180), saturation and
@@ -236,7 +261,8 @@ xx_image_status xxvis_chart_series(xx_image *out, const xxvis_chart_style *style
 
 /** Grid of @p rows x @p columns cells, values row-major (row 0 at the top),
  *  coloured by the colormap from the minimum to the maximum value; a colour
- *  scale bar on the right. */
+ *  scale bar on the right. Distinct finite minimum and maximum values map to
+ *  the colormap endpoints; a constant finite input uses its midpoint. */
 xx_image_status xxvis_chart_heatmap(xx_image *out, const xxvis_chart_style *style, const double *values, size_t columns, size_t rows);
 
 /** Hexagonal binning (pointy-top hexagons of @p hex_radius pixels, 0 = 10) of

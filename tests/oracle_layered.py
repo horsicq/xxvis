@@ -117,7 +117,7 @@ def main():
     work.mkdir(parents=True, exist_ok=True)
     flt = sys.argv[3] if len(sys.argv) > 3 else ''
     records = []
-    damage_exe = str(Path(dump).with_name('xxvis_damage.exe'))
+    damage_exe = str(Path(dump).with_name('xxvis_damage.exe' if os.name == 'nt' else 'xxvis_damage'))
     rng = random.Random(127401)
     for module_name in MODULES:
         module = importlib.import_module('oracle_layered_' + module_name)

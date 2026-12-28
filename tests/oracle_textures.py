@@ -10,6 +10,7 @@ decoded by xxvis_dump; the pixels are compared with a reference that does not
 come from the decoder under test:
 
   BC1..BC7 blocks      Pillow's DDS decoder (the same random blocks wrapped in a DDS file)
+                       BC2/BC3 use legacy DXT3/DXT5 when a capability probe rejects DXGI.
   ETC1/ETC2/EAC, ASTC,
   PVRTC1 blocks        the pure-Python decoders in tests/texref (written from the
                        specifications, independently of the C code)
@@ -24,6 +25,7 @@ decoder: it must end with a normal exit code within the time limit.
 Every decoder run goes through a memory / time / output capped runner.
 Exit 0 when everything matches, 1 on a mismatch, 77 when Pillow is missing.
 """
+import functools
 import io
 import os
 import random
@@ -34,7 +36,9 @@ import zlib
 
 try:
     from PIL import Image
-except ImportError:
+except ModuleNotFoundError as exc:
+    if exc.name != "PIL":
+        raise
     print("Pillow not installed: skipping")
     sys.exit(77)
 
@@ -159,9 +163,28 @@ def dds_dx10(dxgi, w, h, data):
     return hdr + data
 
 
+def dds_fourcc(fourcc, w, h, data):
+    hdr = b"DDS " + struct.pack("<7I", 124, 0x1007, h, w, len(data), 0, 1) + b"\0" * 44
+    hdr += struct.pack("<2I", 32, 4) + fourcc + b"\0" * 20 + struct.pack("<5I", 0x1000, 0, 0, 0, 0)
+    return hdr + data
+
+
+@functools.lru_cache(maxsize=2)
+def _pillow_bc_dxgi(dxgi):
+    """Probe each valid block once. Only unsupported DXGI references select FourCC."""
+    try:
+        with Image.open(io.BytesIO(dds_dx10(dxgi, 4, 4, b"\0" * 16))) as im:
+            im.convert("RGBA").tobytes()
+    except NotImplementedError:
+        return False
+    return True
+
+
 def pillow_bc(dxgi, w, h, data):
-    im = Image.open(io.BytesIO(dds_dx10(dxgi, w, h, data)))
-    return im.convert("RGBA").tobytes()
+    fourcc = {74: b"DXT3", 77: b"DXT5"}.get(dxgi)
+    blob = dds_fourcc(fourcc, w, h, data) if fourcc and not _pillow_bc_dxgi(dxgi) else dds_dx10(dxgi, w, h, data)
+    with Image.open(io.BytesIO(blob)) as im:
+        return im.convert("RGBA").tobytes()
 
 
 def ref_bc1_rgb(data, w, h):

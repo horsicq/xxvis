@@ -7,6 +7,7 @@
 #include "xxvis/xxvis.h"
 #include "xxvis_draw_internal.h"
 
+#include <float.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -157,12 +158,18 @@ static void xv_format_axis_labels(xv_axis *ax)
 
 static void xv_format_pair(double vmin, double vmax, char *min_buf, size_t min_cap, char *max_buf, size_t max_cap)
 {
-    double span = fabs(vmax - vmin);
     double max_abs = fmax(fabs(vmin), fabs(vmax));
-    double ztol = 1e-12 * (span > 0.0 ? span : 1.0);
-    double a = fabs(vmin) < ztol ? 0.0 : vmin;
-    double b = fabs(vmax) < ztol ? 0.0 : vmax;
-    if (max_abs < 1e6 && (span == 0.0 || span >= 1e-4)) {
+    /* Only small magnitudes use fixed-format heuristics. Bound their inputs
+     * so speculative evaluation cannot overflow for large endpoints. */
+    double span = fabs(fmin(1e6, fmax(-1e6, vmax)) - fmin(1e6, fmax(-1e6, vmin)));
+    double a = vmin == 0.0 ? 0.0 : vmin;
+    double b = vmax == 0.0 ? 0.0 : vmax;
+    if (a == b) {
+        snprintf(min_buf, min_cap, "%.3g", a);
+        snprintf(max_buf, max_cap, "%.3g", b);
+        return;
+    }
+    if (max_abs < 1e6 && span >= 1e-4) {
         int d0 = 0;
         if (span > 0.0 && (span < 1.0 - 1e-9 || fabs(a - round(a)) > 1e-6 || fabs(b - round(b)) > 1e-6)) {
             d0 = (int)ceil(-log10(span) - 1e-9) + 1;
@@ -174,15 +181,15 @@ static void xv_format_pair(double vmin, double vmax, char *min_buf, size_t min_c
             snprintf(max_buf, max_cap, "%.*f", d, b);
             xv_strip_fixed_zeros(min_buf);
             xv_strip_fixed_zeros(max_buf);
-            if (span == 0.0 || strcmp(min_buf, max_buf) != 0) return;
+            if (strcmp(min_buf, max_buf) != 0) return;
         }
     }
-    for (int p = 3; p <= 12; ++p) {
+    for (int p = 3; p <= DBL_DECIMAL_DIG; ++p) {
         snprintf(min_buf, min_cap, "%.*g", p, a);
         snprintf(max_buf, max_cap, "%.*g", p, b);
         xv_normalize_neg_zero(min_buf);
         xv_normalize_neg_zero(max_buf);
-        if (span == 0.0 || strcmp(min_buf, max_buf) != 0) return;
+        if (strcmp(min_buf, max_buf) != 0) return;
     }
 }
 
@@ -582,7 +589,7 @@ xx_image_status xxvis_chart_scatter(xx_image *out, const xxvis_chart_style *styl
         for (size_t i = 0; i < count; ++i) {
             uint32_t col;
             if (!isfinite(x[i]) || !isfinite(y[i])) continue;
-            col = (style->colors && style->color_count > 0) ? style->colors[i % style->color_count] : xv_default_colors[0];
+            col = xv_pick_color(style, i);
             xv_fill_disc(f, &lay.plot, xv_map_x(&x_ax, &lay.plot, x[i]), xv_map_y(&y_ax, &lay.plot, y[i]), r, col);
         }
     }
@@ -706,6 +713,21 @@ xx_image_status xxvis_chart_series(xx_image *out, const xxvis_chart_style *style
     return XX_IMAGE_OK;
 }
 
+static double xv_heatmap_fraction(double value, double vmin, double vmax)
+{
+    if (vmin == vmax) return 0.5;
+    if (value <= vmin) return 0.0;
+    if (value >= vmax) return 1.0;
+    /* A power-of-two scale preserves normal values exactly. Bound the
+     * capacity calculation too, even if a compiler evaluates it eagerly.
+     * Ordinary and subnormal spans retain their direct differences. */
+    double factor = vmin < 0.0 && vmax > 0.0 && vmax >= DBL_MAX + fmin(vmin, 0.0) ? 0.5 : 1.0;
+    value *= factor;
+    vmin *= factor;
+    vmax *= factor;
+    return (value - vmin) / (vmax - vmin);
+}
+
 xx_image_status xxvis_chart_heatmap(xx_image *out, const xxvis_chart_style *style, const double *values, size_t columns, size_t rows)
 {
     xx_image_status st = xv_chart_validate(out, style);
@@ -728,7 +750,6 @@ xx_image_status xxvis_chart_heatmap(xx_image *out, const xxvis_chart_style *styl
         }
     }
     if (has_data) {
-        xv_widen_range(&vmin, &vmax, true);
         xv_axis_compute(0.0, (double)columns, true, true, false, &x_ax);
         xv_axis_compute(0.0, (double)rows, true, true, true, &y_ax);
     } else {
@@ -741,7 +762,6 @@ xx_image_status xxvis_chart_heatmap(xx_image *out, const xxvis_chart_style *styl
 
     if (has_data) {
         xx_image_frame *f = &out->frames[0];
-        double span = vmax - vmin;
         for (size_t r = 0; r < rows; ++r) {
             int32_t cy0 = lay.plot.y + (int32_t)((uint64_t)r * (uint64_t)lay.plot.h / rows);
             int32_t cy1 = lay.plot.y + (int32_t)((uint64_t)(r + 1u) * (uint64_t)lay.plot.h / rows);
@@ -754,7 +774,7 @@ xx_image_status xxvis_chart_heatmap(xx_image *out, const xxvis_chart_style *styl
                 cx0 = lay.plot.x + (int32_t)((uint64_t)c * (uint64_t)lay.plot.w / columns);
                 cx1 = lay.plot.x + (int32_t)((uint64_t)(c + 1u) * (uint64_t)lay.plot.w / columns);
                 if (cx1 <= cx0) continue;
-                t = span > 0.0 ? (v - vmin) / span : 0.5;
+                t = xv_heatmap_fraction(v, vmin, vmax);
                 xv_fill_rect(f, &lay.plot, cx0, cy0, cx1 - cx0, cy1 - cy0, xxvis_colormap_color(style->colormap, t));
             }
         }

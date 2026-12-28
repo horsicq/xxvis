@@ -154,8 +154,8 @@ static void test_scaled_partial(void)
 static void test_still_pages(void)
 {
     xx_image image;
-    uint32_t width = 0, height = 0;
-    uint8_t *pixels;
+    const uint32_t first[] = {TEST_BLUE, TEST_RED, TEST_BLUE};
+    const uint32_t second[] = {TEST_BLUE, TEST_GREEN, TEST_BLUE};
     init_animation(&image, 1, 2);
     if (!image.frames) return;
     image.info.is_animated = false;
@@ -163,10 +163,8 @@ static void test_still_pages(void)
     set_frame(&image, 1, 0, TEST_GREEN, 0);
     CHECK(xxvis_contain(&image, 3, 1, TEST_BLUE, XXVIS_RESAMPLE_NEAREST) == XX_IMAGE_OK);
     CHECK(!xxvis_is_animation(&image));
-    pixels = xxvis_frame_pixels(&image, 1, &width, &height);
-    CHECK(pixels && width == 1 && height == 1);
-    if (pixels) CHECK(pixels[0] == 0 && pixels[1] == 255 && pixels[2] == 0 && pixels[3] == 255);
-    free(pixels);
+    expect_frame(&image, 0, first, 3, 1);
+    expect_frame(&image, 1, second, 3, 1);
     xx_image_free(&image);
 }
 

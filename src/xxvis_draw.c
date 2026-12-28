@@ -367,8 +367,7 @@ void xxvis_text_size(const char *text, uint32_t scale, uint32_t *width, uint32_t
 
 xx_image_status xxvis_draw_text(xx_image *image, int32_t x, int32_t y, const char *text, uint32_t rgba, uint32_t scale)
 {
-    if (!image || !text || scale < 1 || scale > 16) return XX_IMAGE_ERR_ARGUMENT;
-    if (image->frame_count && !image->frames) return XX_IMAGE_ERR_ARGUMENT;
+    if (!image || !image->frame_count || !image->frames || !text || scale < 1 || scale > 16) return XX_IMAGE_ERR_ARGUMENT;
     if (!*text || !(rgba & 0xFFu)) return XX_IMAGE_OK;
     for (size_t i = 0; i < image->frame_count; ++i) {
         xx_image_frame *f = &image->frames[i];

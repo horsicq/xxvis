@@ -25,12 +25,7 @@ static bool xv_frame_pixels(const xx_image_frame *f, size_t *out_px)
 static xx_image_status xv_check_image_frames(const xx_image *image, size_t *out_max_px)
 {
     size_t max_px = 0;
-    if (!image) return XX_IMAGE_ERR_ARGUMENT;
-    if (!image->frame_count) {
-        if (out_max_px) *out_max_px = 0;
-        return XX_IMAGE_OK;
-    }
-    if (!image->frames) return XX_IMAGE_ERR_ARGUMENT;
+    if (!image || !image->frame_count || !image->frames) return XX_IMAGE_ERR_ARGUMENT;
     for (size_t i = 0; i < image->frame_count; ++i) {
         size_t px = 0;
         const xx_image_frame *f = &image->frames[i];

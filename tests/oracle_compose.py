@@ -7,7 +7,7 @@ must come back
 as the requested frame unchanged, at its own size; real animations (GIF disposal modes, APNG blend /
 dispose, WebP ANMF, FLI / FLC) must be composed the way Pillow's seek() shows them.
 
-The reference is Pillow 12 (Image.open + seek / ico size), never xxfclib.  DDS mipmaps have no reader
+The reference is Pillow (Image.open + seek / ico size), never xxfclib.  DDS mipmaps have no reader
 that exposes levels > 0, so the generated DDS is written from the spec with known pixels (level 0 is
 also checked against Pillow to prove the fixture is valid).
 
@@ -15,25 +15,31 @@ Pixel comparison: exact (tolerance 0) except where a case states otherwise.  Pix
 whatever their RGB is (a transparent pixel has no colour; Pillow keeps the palette RGB there).
 
 Every decoder run goes through capped_run.py.  Usage:
-    python -I oracle_compose.py <xxvis_dump.exe> <work_dir> [filter]
-Exit 0 all pass, 1 failures, 77 Pillow missing.
+    python -I oracle_compose.py <xxvis_dump> <work_dir> [filter] [--corpus DIR] [--ffmpeg EXE]
+The optional Pillow sample corpus defaults to XXVIS_PILLOW_CORPUS. FFmpeg defaults to
+XXVIS_FFMPEG or a PATH lookup; --no-ffmpeg disables alternate references. Generated
+fixtures are deterministic for the same Pillow build and need no external corpus.
+Exit 0 all comparisons pass, 1 failures, 77 missing Pillow/limits or no comparisons.
 """
+import argparse
 import io
 import os
+import shutil
+import stat
 import struct
 import subprocess
 import sys
 
 try:
-    from PIL import Image, ImageDraw
-except ImportError:  # pragma: no cover
+    from PIL import Image, ImageDraw, features
+except ModuleNotFoundError as exc:  # pragma: no cover
+    if exc.name != "PIL":
+        raise
     print("SKIP: Pillow not installed")
     sys.exit(77)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CAPPED_RUN = os.path.join(HERE, "capped_run.py")
-PILLOW = r"F:\xxfclib_samples\pillow_tests_images"
-FFMPEG = r"C:\ProgramData\chocolatey\bin\ffmpeg.exe"
 MAX_FRAMES = 48  # frames checked per file (long FLI files: the first ones)
 # Known divergences, unchanged by this test's subject (they fail the same before and after the
 # still / animation split): printed as KNOWN, not counted as failures.
@@ -77,26 +83,26 @@ def dump(exe, path, work, tag, frame, mode="--compose"):
     return 0, txt.strip(), (w, h), body, count
 
 
-def ffmpeg_frames(path, work, tag, size, count):
-    """The first count frames as ffmpeg's decoder composes them (RGBA), or [] when ffmpeg fails."""
-    if not os.path.exists(FFMPEG):
-        return []
+class ReferenceFailure(Exception):
+    pass
+
+
+def ffmpeg_frames(executable, path, work, tag, size, count):
+    """The first count composed RGBA frames; a configured reader failure is an error."""
     raw = os.path.join(work, tag + "_ffmpeg.raw")
     if os.path.exists(raw):
         os.remove(raw)
-    rc, _ = run_capped([FFMPEG, "-y", "-v", "error", "-i", path, "-fps_mode", "passthrough", "-frames:v", str(count),
+    rc, text = run_capped([executable, "-y", "-v", "error", "-threads", "1", "-i", path,
+                        "-threads", "1", "-fps_mode", "passthrough", "-frames:v", str(count),
                         "-f", "rawvideo", "-pix_fmt", "rgba", raw], os.path.join(work, tag + "_ffmpeg.log"))
     if rc != 0 or not os.path.exists(raw):
-        return []
+        raise ReferenceFailure(f"ffmpeg rc={rc}, output missing={not os.path.exists(raw)}: {text[:200]}")
     n = size[0] * size[1] * 4
-    out = []
     with open(raw, "rb") as f:
-        for _ in range(count):
-            b = f.read(n)
-            if len(b) != n:
-                break
-            out.append(b)
-    return out
+        data = f.read(n * count + 1)
+    if len(data) != n * count:
+        raise ReferenceFailure(f"ffmpeg wrote {len(data)} bytes, expected {n * count}")
+    return [data[i * n:(i + 1) * n] for i in range(count)]
 
 
 def rgba_of(im):
@@ -118,15 +124,17 @@ def diff(a, b, tol):
 
 
 class Runner:
-    def __init__(self, exe, work, flt):
+    def __init__(self, exe, work, flt, corpus=None, ffmpeg=None):
         self.exe, self.work, self.flt = exe, work, flt
-        self.passed = self.failed = self.known = 0
+        self.corpus, self.ffmpeg = corpus, ffmpeg
+        self.passed = self.failed = self.known = self.skipped = 0
+        self.ffmpeg_noted = False
         self.alt_used = []  # frames that matched ffmpeg where Pillow differs
 
-    def report(self, ok, name, msg=""):
+    def report(self, ok, name, msg="", allow_known=False):
         if ok:
             self.passed += 1
-        elif name in KNOWN:
+        elif allow_known and name in KNOWN:
             self.known += 1
             print(f"KNOWN {name} {msg} ({KNOWN[name]})")
         else:
@@ -144,18 +152,52 @@ class Runner:
         if size != tuple(ref_size):
             self.report(False, tag, f"size {size} != reference {tuple(ref_size)}")
             return count
+        if len(got) != len(ref):
+            self.report(False, tag, f"pixel buffer has {len(got)} bytes, expected {len(ref)}")
+            return count
         bad, worst = diff(got, ref, tol)
         if bad and alt is not None and len(alt) == len(ref):
             bad2, worst2 = diff(got, alt, tol)
             if bad2 == 0:
                 self.alt_used.append(tag)
-            self.report(bad2 == 0, tag, f"{bad} pixels differ from Pillow (max {worst}), {bad2} from ffmpeg (max {worst2})")
+            self.report(bad2 == 0, tag, f"{bad} pixels differ from Pillow (max {worst}), {bad2} from ffmpeg (max {worst2})", allow_known=True)
             return count
-        self.report(bad == 0, tag, f"{bad} pixels differ (max {worst}, tolerance {tol})")
+        self.report(bad == 0, tag, f"{bad} pixels differ (max {worst}, tolerance {tol})", allow_known=True)
         return count
 
     def want(self, name):
         return not self.flt or self.flt in name
+
+    def skip(self, name, reason):
+        self.skipped += 1
+        print(f"SKIP {name}: {reason}")
+
+    def check(self, name, callback, *args, **kwargs):
+        if not self.want(name):
+            return
+        try:
+            callback(name, *args, **kwargs)
+        except (OSError, ValueError, EOFError, ReferenceFailure) as exc:
+            self.report(False, name, f"reference/decoder error: {exc}")
+
+    def sample(self, name, relative, callback, **kwargs):
+        if not self.want(name):
+            return
+        if self.corpus is None:
+            self.skip(name, "optional corpus not configured; use --corpus or XXVIS_PILLOW_CORPUS")
+            return
+        path = os.path.join(self.corpus, relative)
+        try:
+            mode = os.stat(path).st_mode
+        except FileNotFoundError:
+            self.skip(name, f"optional sample missing: {path}")
+        except OSError as exc:
+            self.report(False, name, f"cannot access sample {path}: {exc}")
+        else:
+            if not stat.S_ISREG(mode):
+                self.report(False, name, f"sample is not a regular file: {path}")
+            else:
+                self.check(name, callback, path, **kwargs)
 
     # --- Pillow sequences ---------------------------------------------------------------------
     def pillow_sequence(self, name, path, tol=0, ffmpeg=False):
@@ -168,28 +210,35 @@ class Runner:
         if not self.want(name):
             return
         refs = []
-        skip = 0
-        n = 0
+        skip = n = 0
+        size0 = None
+        pillow_error = None
         try:
             with Image.open(path) as im:
                 n = getattr(im, "n_frames", 1)
                 skip = 1 if im.info.get("default_image") else 0
+                size0 = im.size
                 for i in range(skip, min(n, MAX_FRAMES + skip)):
                     im.seek(i)
                     refs.append((im.size, rgba_of(im)))
-                size0 = im.size
-        except (OSError, ValueError) as e:
-            if not ffmpeg or not refs and not n:
-                self.report(False, name, f"Pillow cannot read the reference: {e}")
+        except (OSError, ValueError, EOFError) as exc:
+            pillow_error = exc
+            if size0 is None or n <= skip:
+                self.report(False, name, f"Pillow cannot read the reference: {exc}")
                 return
-            print(f"note {name}: Pillow stops after {len(refs)} frames ({e}); ffmpeg is the reference")
-            with Image.open(path) as im:
-                size0 = im.size
         alts = []
-        if ffmpeg:
-            alts = ffmpeg_frames(path, self.work, name, size0, min(n - skip, MAX_FRAMES))
+        if ffmpeg and self.ffmpeg:
+            alts = ffmpeg_frames(self.ffmpeg, path, self.work, name, size0, min(n - skip, MAX_FRAMES))
             if len(refs) < len(alts):
-                refs = refs + [(size0, a) for a in alts[len(refs):]]
+                refs += [(size0, a) for a in alts[len(refs):]]
+        elif ffmpeg and not self.ffmpeg_noted:
+            self.skip("ffmpeg", "optional alternate reference unavailable or disabled")
+            self.ffmpeg_noted = True
+        if pillow_error:
+            if len(refs) < min(n - skip, MAX_FRAMES):
+                self.report(False, name + "_reference", f"Pillow reference incomplete: {pillow_error}; no complete alternate")
+            else:
+                print(f"note {name}: Pillow stopped early ({pillow_error}); ffmpeg supplies the remaining reference frames")
         count = 0
         for i, (size, ref) in enumerate(refs):
             count = self.frame(name, path, i, size, ref, tol, alts[i] if i < len(alts) else None) or count
@@ -199,6 +248,9 @@ class Runner:
         """Frames first.. of a still: the composed frame must be the frame exactly as stored
         (xxvis_dump --frame k), at its own size, never blended over the earlier frames."""
         rc, txt, size, got, count = dump(self.exe, path, self.work, name + "_n", 0, "--frame")
+        if rc != 0 or count <= 0:
+            self.report(False, name + "_probe", f"rc={rc}, frames={count}: {txt[:200]}")
+            return 0
         for k in range(first, min(count, MAX_FRAMES)):
             rc1, _, s1, raw, _ = dump(self.exe, path, self.work, f"{name}_raw{k}", k, "--frame")
             rc2, _, s2, comp, _ = dump(self.exe, path, self.work, f"{name}_cmp{k}", k)
@@ -244,9 +296,27 @@ class Runner:
         for s, i in sorted(seen.items()):
             self.frame(name, path, i, s, refs[s])
 
+    def fixed_frames(self, name, fixture):
+        path, refs = fixture
+        count = 0
+        for i, (size, ref) in enumerate(refs):
+            count = self.frame(name, path, i, size, ref) or count
+        self.report(count == len(refs), name + "_count", f"xxfclib frames {count} != {len(refs)}")
 
-def make_fixtures(work):
-    fx = {}
+    def mipmaps(self, name, fixture):
+        path, mips = fixture
+        with Image.open(path) as im:
+            self.report(rgba_of(im) == mips[0][1], name + "_pillow_level0", "Pillow disagrees with the spec fixture")
+        for i, (size, ref) in enumerate(mips):
+            self.frame(name, path, i, size, ref)
+
+    def pillow_dds(self, name, path):
+        with Image.open(path) as im:
+            self.frame(name, path, 0, im.size, rgba_of(im))
+        self.stored_frames(name, path)
+
+
+def fixture_ico(work):
     # ICO: three sizes with different pictures (Pillow uses append_images per size)
     pics = []
     for s, col in ((16, (255, 0, 0, 255)), (32, (0, 160, 0, 200)), (48, (0, 0, 255, 255))):
@@ -256,8 +326,10 @@ def make_fixtures(work):
         pics.append(im)
     p = os.path.join(work, "sizes.ico")
     pics[2].save(p, sizes=[(16, 16), (32, 32), (48, 48)], append_images=pics[:2])
-    fx["ico"] = p
+    return p
 
+
+def fixture_tiff(work):
     # TIFF: pages of different sizes and modes
     pages = [Image.new("RGBA", (20, 10), (10, 200, 30, 255)), Image.new("RGB", (7, 13), (200, 20, 20)),
              Image.new("L", (30, 30), 90)]
@@ -266,8 +338,10 @@ def make_fixtures(work):
     ImageDraw.Draw(pages[2]).ellipse((4, 4, 25, 25), fill=220)
     p = os.path.join(work, "pages.tif")
     pages[0].save(p, save_all=True, append_images=pages[1:], compression="tiff_lzw")
-    fx["tiff"] = p
+    return p
 
+
+def fixture_dcx(work):
     # DCX: PCX pages of different sizes behind a DCX directory (magic 987654321, offsets, 0)
     pcx = []
     for size, col in (((12, 9), (250, 120, 0)), ((5, 17), (0, 90, 250))):
@@ -288,8 +362,10 @@ def make_fixtures(work):
             f.write(b)
     # Pillow's DCX reader keeps page 0's size for later pages, so each page's reference is that PCX
     # page decoded on its own by Pillow
-    fx["dcx"] = (p, [(Image.open(io.BytesIO(b)).size, rgba_of(Image.open(io.BytesIO(b)))) for b in pcx])
+    return (p, [(Image.open(io.BytesIO(b)).size, rgba_of(Image.open(io.BytesIO(b)))) for b in pcx])
 
+
+def fixture_dds(work):
     # DDS: uncompressed A8R8G8B8 with 4 mip levels (16x8 .. 2x1), every level a different pattern
     w, h, levels = 16, 8, 4
     mips = []
@@ -311,8 +387,10 @@ def make_fixtures(work):
     p = os.path.join(work, "mips.dds")
     with open(p, "wb") as f:
         f.write(b"DDS " + hdr + body)
-    fx["dds"] = (p, mips)
+    return (p, mips)
 
+
+def fixture_gif(work):
     # GIF: partial frames (Pillow crops them to the changed box), disposal 0/1/2/3, transparency
     frames = []
     base = Image.new("RGBA", (24, 16), (200, 10, 10, 255))
@@ -325,8 +403,10 @@ def make_fixtures(work):
         frames.append(im)
     p = os.path.join(work, "disposal.gif")
     frames[0].save(p, save_all=True, append_images=frames[1:], duration=40, loop=0, disposal=[1, 3, 2, 0, 1])
-    fx["gif"] = p
+    return p
 
+
+def fixture_apng(work):
     # APNG: OVER / SOURCE blending, NONE / BACKGROUND / PREVIOUS disposal (opaque or fully clear pixels,
     # so every reader composes the same bytes)
     af = [Image.new("RGBA", (16, 16), c) for c in ((230, 20, 40, 255), (0, 0, 0, 0), (0, 0, 0, 0), (0, 0, 0, 0))]
@@ -335,8 +415,10 @@ def make_fixtures(work):
     ImageDraw.Draw(af[3]).rectangle((1, 1, 8, 8), fill=(220, 140, 20, 255))
     p = os.path.join(work, "blend_dispose.png")
     af[0].save(p, save_all=True, append_images=af[1:], blend=[0, 1, 1, 0], disposal=[0, 2, 1, 0], duration=40)
-    fx["apng"] = p
+    return p
 
+
+def fixture_webp(work):
     # WebP animation (lossless): transparent areas, moving box
     wf = []
     for i in range(4):
@@ -347,8 +429,10 @@ def make_fixtures(work):
         wf.append(im)
     p = os.path.join(work, "anim.webp")
     wf[0].save(p, save_all=True, append_images=wf[1:], duration=50, loop=0, lossless=True)
-    fx["webp"] = p
+    return p
 
+
+def fixture_ani(work):
     # ANI (RIFF ACON): two ICO steps, the second mostly transparent.  A cursor player shows each step
     # on its own, so composed step 1 must be Pillow's decode of icon 1 (not icon 1 over icon 0).
     icons = []
@@ -367,8 +451,10 @@ def make_fixtures(work):
     p = os.path.join(work, "steps.ani")
     with open(p, "wb") as f:
         f.write(b"RIFF" + struct.pack("<I", len(body)) + body)
-    fx["ani"] = (p, [((16, 16), rgba_of(Image.open(io.BytesIO(b)))) for b in icons])
+    return (p, [((16, 16), rgba_of(Image.open(io.BytesIO(b)))) for b in icons])
 
+
+def fixture_xcursor(work):
     # Xcursor: an animated 2-step cursor (delay 50 ms) written from the format description; the
     # pixels are premultiplied ARGB, the reference is the straight RGBA they stand for.
     steps = []
@@ -395,80 +481,112 @@ def make_fixtures(work):
     p = os.path.join(work, "steps.xcursor")
     with open(p, "wb") as f:
         f.write(b"Xcur" + struct.pack("<III", 16, 0x10000, len(steps)) + toc + chunks)
-    fx["xcursor"] = (p, [((8, 8), b"".join(bytes((r, g, b, a)) for a, r, g, b in px)) for px in steps])
-    return fx
+    return (p, [((8, 8), b"".join(bytes((r, g, b, a)) for a, r, g, b in px)) for px in steps])
+
+
+def make_fixtures(work, runner=None):
+    fixtures = {}
+    for name, key, build in (
+        ("gen_ico", "ico", fixture_ico),
+        ("gen_tiff_pages", "tiff", fixture_tiff),
+        ("gen_dcx_pages", "dcx", fixture_dcx),
+        ("gen_dds_mips", "dds", fixture_dds),
+        ("gen_gif_disposal", "gif", fixture_gif),
+        ("gen_apng_blend_dispose", "apng", fixture_apng),
+        ("gen_webp_anim", "webp", fixture_webp),
+        ("gen_ani_steps", "ani", fixture_ani),
+        ("gen_xcursor_steps", "xcursor", fixture_xcursor)):
+        if runner is not None and not runner.want(name):
+            continue
+        if key == "webp":
+            Image.init()
+        if key == "webp" and (not features.check("webp") or "WEBP" not in Image.SAVE_ALL):
+            if runner is None:
+                raise ReferenceFailure("Pillow WebP animation support unavailable")
+            runner.skip(name, "Pillow WebP animation support unavailable")
+            continue
+        try:
+            fixtures[key] = build(work)
+        except (OSError, ValueError) as exc:
+            if runner is None:
+                raise
+            runner.report(False, name, f"fixture generation failed: {exc}")
+    return fixtures
 
 
 def main():
-    if len(sys.argv) < 3:
-        print(__doc__)
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("exe", help="xxvis_dump executable")
+    parser.add_argument("work", help="directory for generated fixtures, raw pixels and logs")
+    parser.add_argument("filter", nargs="?", default="", help="case-name substring")
+    parser.add_argument("--corpus", default=os.environ.get("XXVIS_PILLOW_CORPUS"),
+                        help="optional Pillow Tests/images directory (or XXVIS_PILLOW_CORPUS)")
+    ff = parser.add_mutually_exclusive_group()
+    ff.add_argument("--ffmpeg", default=os.environ.get("XXVIS_FFMPEG"),
+                    help="optional ffmpeg path/command (or XXVIS_FFMPEG; default: PATH)")
+    ff.add_argument("--no-ffmpeg", action="store_true", help="use Pillow references only")
+    args = parser.parse_args()
+    ffmpeg = None
+    if not args.no_ffmpeg:
+        ffmpeg = shutil.which(args.ffmpeg if args.ffmpeg is not None else "ffmpeg")
+        if args.ffmpeg and ffmpeg is None:
+            parser.error(f"configured ffmpeg executable not found: {args.ffmpeg}")
+    corpus = os.path.abspath(args.corpus) if args.corpus else None
+    if corpus and os.path.exists(corpus) and not os.path.isdir(corpus):
+        parser.error(f"corpus is not a directory: {corpus}")
+    probe = subprocess.run([sys.executable, "-I", CAPPED_RUN, "--check"],
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=10)
+    if probe.returncode == 77:
+        print("SKIP: oracle process limits unavailable: " + probe.stdout.strip())
+        return 77
+    if probe.returncode:
+        print("FAIL process-limit probe: " + probe.stdout.strip() + probe.stderr.strip())
         return 1
-    exe, work = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
-    flt = sys.argv[3] if len(sys.argv) > 3 else ""
+    exe, work = os.path.abspath(args.exe), os.path.abspath(args.work)
     os.makedirs(work, exist_ok=True)
-    r = Runner(exe, work, flt)
-    fx = make_fixtures(work)
+    r = Runner(exe, work, args.filter, corpus, ffmpeg)
+    print(f"note: Pillow {getattr(Image, '__version__', 'unknown')}; corpus={corpus or 'not configured'}; ffmpeg={ffmpeg or 'disabled/unavailable'}")
+    fx = make_fixtures(work, r)
 
-    # ---- stills: the requested frame unchanged, at its own size -------------------------------
-    r.pillow_ico("gen_ico", fx["ico"])
-    r.pillow_sequence("gen_tiff_pages", fx["tiff"])
-    if r.want("gen_dcx_pages"):
-        p, refs = fx["dcx"]
-        count = 0
-        for i, (size, ref) in enumerate(refs):
-            count = r.frame("gen_dcx_pages", p, i, size, ref) or count
-        r.report(count == len(refs), "gen_dcx_pages_count", f"xxfclib frames {count} != {len(refs)}")
-    if r.want("gen_dds_mips"):
-        p, mips = fx["dds"]
-        with Image.open(p) as im:  # the fixture is valid: Pillow reads level 0 the same
-            r.report(rgba_of(im) == mips[0][1], "gen_dds_mips_pillow_level0", "Pillow disagrees with the spec fixture")
-        for i, (size, ref) in enumerate(mips):
-            r.frame("gen_dds_mips", p, i, size, ref)
-    for s in ("python.ico", "pillow.ico", "hopper.ico"):
-        r.pillow_ico("ico_" + s.split(".")[0], os.path.join(PILLOW, s))
-    for s in ("multipage.tiff", "multipage-lastframe.tif"):
-        r.pillow_sequence("tif_" + s.split(".")[0].replace("-", "_"), os.path.join(PILLOW, s))
-    for s in ("negative_top_left_layer.psd", "negative_layer_count.psd", "rgba.psd", "hopper.psd"):
-        r.pillow_psd("psd_" + s.split(".")[0], os.path.join(PILLOW, s))
-    for s in ("argb-32bpp_MipMaps-1.dds", "dxt1-rgb-4bbp-noalpha_MipMaps-1.dds", "dxt5-argb-8bbp-interpolatedalpha_MipMaps-1.dds"):
-        name = "dds_" + s.split("_")[0].replace("-", "_")
-        if not r.want(name):
-            continue
-        p = os.path.join(PILLOW, s)
-        with Image.open(p) as im:
-            r.frame(name, p, 0, im.size, rgba_of(im))
-        # levels > 0 (these samples have one level; the generated DDS above has four): no independent
-        # reader exposes them; the frame must come back exactly as stored (--frame k)
-        r.stored_frames(name, p)
+    for name, key, callback in (
+        ("gen_ico", "ico", r.pillow_ico), ("gen_tiff_pages", "tiff", r.pillow_sequence),
+        ("gen_dcx_pages", "dcx", r.fixed_frames), ("gen_dds_mips", "dds", r.mipmaps),
+        ("gen_apng_blend_dispose", "apng", r.pillow_sequence), ("gen_webp_anim", "webp", r.pillow_sequence),
+        ("gen_ani_steps", "ani", r.fixed_frames), ("gen_xcursor_steps", "xcursor", r.fixed_frames)):
+        if key in fx:
+            r.check(name, callback, fx[key])
+    if "gif" in fx:
+        r.check("gen_gif_disposal", r.pillow_sequence, fx["gif"], ffmpeg=True)
 
-    # ---- animations: composed like Pillow's seek() --------------------------------------------
-    r.pillow_sequence("gen_gif_disposal", fx["gif"], ffmpeg=True)
-    r.pillow_sequence("gen_apng_blend_dispose", fx["apng"])
-    r.pillow_sequence("gen_webp_anim", fx["webp"])
-    for s in ("dispose_none.gif", "dispose_bgnd.gif", "dispose_prev.gif", "dispose_bgnd_transparency.gif",
-              "dispose_bgnd_rgba.gif", "dispose_prev_first_frame.gif", "transparent_dispose.gif", "iss634.gif"):
-        r.pillow_sequence("gif_" + s.split(".")[0], os.path.join(PILLOW, s), ffmpeg=True)
-    for s in ("dispose_op_none.png", "dispose_op_none_region.png", "dispose_op_background.png",
-              "dispose_op_background_region.png", "dispose_op_background_final.png", "dispose_op_previous.png",
-              "dispose_op_previous_region.png", "dispose_op_previous_final.png", "dispose_op_previous_first.png",
-              "blend_op_source_solid.png", "blend_op_source_transparent.png", "blend_op_over.png"):
-        r.pillow_sequence("apng_" + s.split(".")[0], os.path.join(PILLOW, "apng", s))
-    r.pillow_sequence("webp_iss634", os.path.join(PILLOW, "iss634.webp"))
-    for key in ("ani", "xcursor"):
-        name = "gen_" + key + "_steps"
-        if r.want(name):
-            p, refs = fx[key]
-            count = 0
-            for i, (size, ref) in enumerate(refs):
-                count = r.frame(name, p, i, size, ref) or count
-            r.report(count == len(refs), name + "_count", f"xxfclib frames {count} != {len(refs)}")
-    for s in ("hopper.fli", "a.fli", "2422.flc"):
-        r.pillow_sequence("fli_" + s.split(".")[0], os.path.join(PILLOW, s), ffmpeg=True)
+    for sample in ("python.ico", "pillow.ico", "hopper.ico"):
+        r.sample("ico_" + sample.split(".")[0], sample, r.pillow_ico)
+    for sample in ("multipage.tiff", "multipage-lastframe.tif"):
+        r.sample("tif_" + sample.split(".")[0].replace("-", "_"), sample, r.pillow_sequence)
+    for sample in ("negative_top_left_layer.psd", "negative_layer_count.psd", "rgba.psd", "hopper.psd"):
+        r.sample("psd_" + sample.split(".")[0], sample, r.pillow_psd)
+    for sample in ("argb-32bpp_MipMaps-1.dds", "dxt1-rgb-4bbp-noalpha_MipMaps-1.dds", "dxt5-argb-8bbp-interpolatedalpha_MipMaps-1.dds"):
+        r.sample("dds_" + sample.split("_")[0].replace("-", "_"), sample, r.pillow_dds)
+    for sample in ("dispose_none.gif", "dispose_bgnd.gif", "dispose_prev.gif", "dispose_bgnd_transparency.gif",
+                   "dispose_bgnd_rgba.gif", "dispose_prev_first_frame.gif", "transparent_dispose.gif", "iss634.gif"):
+        r.sample("gif_" + sample.split(".")[0], sample, r.pillow_sequence, ffmpeg=True)
+    for sample in ("dispose_op_none.png", "dispose_op_none_region.png", "dispose_op_background.png",
+                   "dispose_op_background_region.png", "dispose_op_background_final.png", "dispose_op_previous.png",
+                   "dispose_op_previous_region.png", "dispose_op_previous_final.png", "dispose_op_previous_first.png",
+                   "blend_op_source_solid.png", "blend_op_source_transparent.png", "blend_op_over.png"):
+        r.sample("apng_" + sample.split(".")[0], os.path.join("apng", sample), r.pillow_sequence)
+    r.sample("webp_iss634", "iss634.webp", r.pillow_sequence)
+    for sample in ("hopper.fli", "a.fli", "2422.flc"):
+        r.sample("fli_" + sample.split(".")[0], sample, r.pillow_sequence, ffmpeg=True)
 
     if r.alt_used:
         print(f"note: {len(r.alt_used)} frames match ffmpeg where Pillow differs: {' '.join(r.alt_used[:40])}")
-    print(f"oracle_compose: {r.passed} passed, {r.failed} failed, {r.known} known divergences")
-    return 1 if r.failed else 0
+    print(f"oracle_compose: {r.passed} passed, {r.failed} failed, {r.known} known divergences, {r.skipped} skipped")
+    if r.failed:
+        return 1
+    if not (r.passed or r.known):
+        print("SKIP: no selected comparisons were available")
+        return 77
+    return 0
 
 
 if __name__ == "__main__":

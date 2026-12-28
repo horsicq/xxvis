@@ -1,92 +1,53 @@
-# Run one command with a hard memory cap, a time limit and an output-size cap (Windows job object).
-#
-#   python -I capped_run.py [--mem-mb 4096] [--timeout 120] [--out FILE] [--max-out-mb 64] -- cmd args...
-#
-# The child (and everything it starts) is killed when it commits more than --mem-mb, runs longer than
-# --timeout seconds, or writes more than --max-out-mb to --out (stdout+stderr go to --out, never to memory).
-# Exit code: the child's, or 124 timeout, 125 output cap, 126 memory cap (best effort), 127 start failure.
-import ctypes
-import ctypes.wintypes as w
+# Copyright (c) 2026 hors<horsicq@gmail.com>
+# SPDX-License-Identifier: MIT
+"""Run a test child with platform-specific memory, time and output limits.
+
+Windows retains the Job Object runner. POSIX uses a new process group,
+sampled group RSS, bounded output and a wall-clock timeout; Linux also sets
+RLIMIT_AS before exec. Unsupported configurations return 77 without running
+the child. --check reports whether a supported limiter is available.
+"""
+import argparse
 import os
-import subprocess
+from pathlib import Path
+import runpy
 import sys
-import time
 
-k32 = ctypes.windll.kernel32
-
-
-class IO_COUNTERS(ctypes.Structure):
-    _fields_ = [(n, ctypes.c_ulonglong) for n in ("r", "wr", "o", "rb", "wb", "ob")]
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
 
 
-class BASIC(ctypes.Structure):
-    _fields_ = [("PerProcessUserTimeLimit", ctypes.c_longlong), ("PerJobUserTimeLimit", ctypes.c_longlong),
-                ("LimitFlags", w.DWORD), ("MinimumWorkingSetSize", ctypes.c_size_t),
-                ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", w.DWORD),
-                ("Affinity", ctypes.c_size_t), ("PriorityClass", w.DWORD), ("SchedulingClass", w.DWORD)]
-
-
-class EXT(ctypes.Structure):
-    _fields_ = [("Basic", BASIC), ("Io", IO_COUNTERS), ("ProcessMemoryLimit", ctypes.c_size_t),
-                ("JobMemoryLimit", ctypes.c_size_t), ("PeakProcessMemoryUsed", ctypes.c_size_t),
-                ("PeakJobMemoryUsed", ctypes.c_size_t)]
+def limits_available():
+    if os.name == 'nt':
+        return True, 'Windows Job Object'
+    if os.name == 'posix':
+        from capped_run_posix import limits_available as check
+        return check()
+    return False, 'no supported process limiter for ' + os.name
 
 
 def main():
-    a = sys.argv[1:]
-    if "--" not in a:
-        print(__doc__ or "usage: capped_run.py [opts] -- cmd", file=sys.stderr)
-        return 2
-    opts, cmd = a[:a.index("--")], a[a.index("--") + 1:]
-    def opt(name, default):
-        return opts[opts.index(name) + 1] if name in opts else default
-    mem = int(opt("--mem-mb", "4096")) << 20
-    timeout = float(opt("--timeout", "120"))
-    out = opt("--out", os.devnull)
-    max_out = int(opt("--max-out-mb", "64")) << 20
-
-    job = k32.CreateJobObjectW(None, None)
-    info = EXT()
-    # 0x100 PROCESS_MEMORY, 0x200 JOB_MEMORY, 0x2000 KILL_ON_JOB_CLOSE
-    info.Basic.LimitFlags = 0x100 | 0x200 | 0x2000
-    info.ProcessMemoryLimit = mem
-    info.JobMemoryLimit = mem * 2
-    if not k32.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info)):
-        print("capped_run: SetInformationJobObject failed", file=sys.stderr)
-        return 127
-    with open(out, "wb") as f:
-        try:
-            p = subprocess.Popen(cmd, stdout=f, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
-                                 creationflags=0x4)  # CREATE_SUSPENDED
-        except OSError as e:
-            print("capped_run: start failed: %s" % e, file=sys.stderr)
-            return 127
-        h = k32.OpenProcess(0x1F0FFF, False, p.pid)
-        k32.AssignProcessToJobObject(job, h)
-        # resume the main thread
-        ntdll = ctypes.windll.ntdll
-        ntdll.NtResumeProcess(h)
-        k32.CloseHandle(h)
-        t0 = time.time()
-        code = None
-        while True:
-            r = p.poll()
-            if r is not None:
-                code = r
-                break
-            if time.time() - t0 > timeout:
-                code = 124
-                break
-            if out != os.devnull and os.path.getsize(out) > max_out:
-                code = 125
-                break
-            time.sleep(0.05)
-    k32.TerminateJobObject(job, code if code is not None else 1)
-    k32.CloseHandle(job)
-    if code not in (124, 125) and code is not None and code & 0xFFFFFFFF in (0xC0000017, 0xC000012D):
-        code = 126
-    return code
+    if sys.argv[1:] == ['--check']:
+        supported, reason = limits_available()
+        print(('Supported: ' if supported else 'SKIP: ') + reason)
+        return 0 if supported else 77
+    if os.name == 'nt':
+        # Keep the existing Windows CLI, Job Object and exit-code handling.
+        runpy.run_path(str(HERE / 'capped_run_windows.py'), run_name='__main__')
+        return 0
+    from capped_run_posix import run
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--mem-mb', type=int, default=4096)
+    parser.add_argument('--timeout', type=float, default=120)
+    parser.add_argument('--out', default=os.devnull)
+    parser.add_argument('--max-out-mb', type=int, default=64)
+    parser.add_argument('command', nargs=argparse.REMAINDER)
+    args = parser.parse_args()
+    command = args.command[1:] if args.command[:1] == ['--'] else args.command
+    if not command or args.mem_mb <= 0 or args.timeout <= 0 or args.max_out_mb <= 0:
+        parser.error('a command and positive resource limits are required')
+    return run(command, Path(args.out), args.mem_mb << 20, args.timeout, args.max_out_mb << 20)
 
 
-if __name__ == "__main__":
-    sys.exit(main())
+if __name__ == '__main__':
+    raise SystemExit(main())

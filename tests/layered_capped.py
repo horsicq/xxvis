@@ -1,6 +1,6 @@
 # Copyright (c) 2026 hors<horsicq@gmail.com>
 # SPDX-License-Identifier: MIT
-"""Run validation children with the campaign's Windows job/output/time caps."""
+"""Run validation children with supported platform memory/output/time caps."""
 import subprocess
 import sys
 from pathlib import Path
@@ -15,8 +15,13 @@ def capped(command, log, timeout=60, read_limit=1024 * 1024):
     args = [PYTHON, '-I', str(CAP), '--mem-mb', '2048', '--timeout', str(timeout),
             '--out', str(log), '--max-out-mb', '32', '--'] + list(map(str, command))
     result = subprocess.run(args, timeout=timeout + 10)
-    with log.open('rb') as stream:
-        output = stream.read(read_limit)
+    if log.exists():
+        with log.open('rb') as stream:
+            output = stream.read(read_limit)
+    else:
+        output = b'capped runner failed before creating its output log\n'
+        if result.returncode == 0:
+            return subprocess.CompletedProcess(command, 127, output, b'')
     # Keep the familiar CompletedProcess API; stderr is merged in the capped log.
     return subprocess.CompletedProcess(command, result.returncode, output, b'')
 
